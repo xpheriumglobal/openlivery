@@ -12,10 +12,8 @@ from .services.model_catalog import DEFAULT_AUDIO_MODEL, DEFAULT_EMBEDDING_MODEL
 # OpenRouter slug: "vendor/model", optionally with a ":variant" suffix.
 MODEL_SLUG_PATTERN = r"^[a-z0-9-]+/[A-Za-z0-9._-]+(?::[a-z0-9-]+)?$"
 
-
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
 
 class RegisterRequest(BaseModel):
     agency_name: str = Field(min_length=2, max_length=180)
@@ -23,11 +21,9 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 
-
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
-
 
 class AgencyOut(ORMModel):
     id: uuid.UUID
@@ -39,12 +35,10 @@ class AgencyOut(ORMModel):
     ios_app_url: str | None = None
     android_app_url: str | None = None
 
-
 class AgencyUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=180)
     slug: str | None = Field(default=None, min_length=2, max_length=180)
     brand_color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
-
 
 class UserOut(ORMModel):
     id: uuid.UUID
@@ -52,7 +46,6 @@ class UserOut(ORMModel):
     email: EmailStr
     role: str
     agency: AgencyOut
-
 
 def check_timezone(value: str) -> str:
     """An IANA zone name the runtime knows, e.g. ``America/Bogota``."""
@@ -64,7 +57,6 @@ def check_timezone(value: str) -> str:
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError("Unknown timezone") from exc
     return name
-
 
 class ClientBase(BaseModel):
     name: str = Field(min_length=1, max_length=180)
@@ -80,10 +72,8 @@ class ClientBase(BaseModel):
     def _known_timezone(cls, value: str) -> str:
         return check_timezone(value)
 
-
 class ClientCreate(ClientBase):
     pass
-
 
 class ClientUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=180)
@@ -98,19 +88,16 @@ class ClientUpdate(BaseModel):
     def _known_timezone(cls, value: str | None) -> str | None:
         return None if value is None else check_timezone(value)
 
-
 class ClientPortalUpdate(BaseModel):
     portal_enabled: bool | None = None
     portal_slug: str | None = Field(default=None, min_length=2, max_length=180)
     portal_title: str | None = Field(default=None, max_length=180)
-
 
 class AgentSummary(ORMModel):
     id: uuid.UUID
     name: str
     is_active: bool
     kind: str = "chat"
-
 
 class ClientOut(ORMModel):
     id: uuid.UUID
@@ -137,7 +124,6 @@ class ClientOut(ORMModel):
         # they are not part of the client anymore.
         return [item for item in value if getattr(item, "deleted_at", None) is None]
 
-
 class PortalUserCreate(BaseModel):
     """A person at the client's business who can answer from the portal or app."""
 
@@ -149,14 +135,12 @@ class PortalUserCreate(BaseModel):
     # after starts as an agent.
     role: str | None = Field(default=None, pattern=r"^(admin|agent)$")
 
-
 class PortalUserUpdate(BaseModel):
     email: EmailStr | None = None
     password: str | None = Field(default=None, min_length=8, max_length=128)
     name: str | None = Field(default=None, max_length=160)
     role: str | None = Field(default=None, pattern=r"^(admin|agent)$")
     is_active: bool | None = None
-
 
 class PortalUserOut(BaseModel):
     id: uuid.UUID
@@ -169,7 +153,6 @@ class PortalUserOut(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-
 class ClientDomainSet(BaseModel):
     # A DNS hostname, e.g. "chat.brand.com". Lowercased and validated as a host.
     # No look-around: pydantic v2's regex engine does not support it.
@@ -178,7 +161,6 @@ class ClientDomainSet(BaseModel):
         max_length=255,
         pattern=r"^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$",
     )
-
 
 class ClientDomainOut(BaseModel):
     domain: str | None
@@ -189,15 +171,12 @@ class ClientDomainOut(BaseModel):
     # Where the CNAME must point, when the deployment says so.
     cname_target: str | None
 
-
 class ProviderKeyUpdate(BaseModel):
     api_key: str = Field(min_length=1)
-
 
 class ProviderKeyToggle(BaseModel):
     # False pauses the stored key: it stays, but replies no longer use it.
     enabled: bool
-
 
 class ProviderOut(BaseModel):
     provider: str
@@ -213,16 +192,13 @@ class ProviderOut(BaseModel):
     enabled: bool = True
     api_key_masked: str = ""
 
-
 # Upper bound of the reply delay sliders, in seconds.
 REPLY_DELAY_MAX_SECONDS = 60
 REPLY_DELAY_ORDER_ERROR = "The maximum reply delay must be greater than or equal to the minimum."
 
-
 def check_reply_delay(minimum: int, maximum: int) -> None:
     if maximum < minimum:
         raise ValueError(REPLY_DELAY_ORDER_ERROR)
-
 
 class ScheduleSlot(BaseModel):
     """One stretch of an agent's week: a weekday (0 Monday to 6 Sunday) and
@@ -239,7 +215,6 @@ class ScheduleSlot(BaseModel):
         check_slots([self.model_dump()])
         return self
 
-
 class AgentBase(BaseModel):
     client_id: uuid.UUID
     name: str = Field(min_length=1, max_length=180)
@@ -252,6 +227,9 @@ class AgentBase(BaseModel):
     brief_dos: str = ""
     brief_donts: str = ""
     model: str = ""
+    # LYRA Toggle: when True, replies go through LYRA Gateway (Dify) instead of OpenRouter.
+    use_lyra: bool = False
+    lyra_client_id: str = Field(default="", max_length=80)
     provider: str = Field(default="openrouter", pattern=r"^(openrouter)$")
     prompt_language: str = Field(default="es", pattern=r"^(en|es)$")
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
@@ -282,10 +260,8 @@ class AgentBase(BaseModel):
         check_reply_delay(self.reply_delay_min_seconds, self.reply_delay_max_seconds)
         return self
 
-
 class AgentCreate(AgentBase):
     pass
-
 
 class AgentUpdate(BaseModel):
     client_id: uuid.UUID | None = None
@@ -299,6 +275,8 @@ class AgentUpdate(BaseModel):
     brief_dos: str | None = None
     brief_donts: str | None = None
     model: str | None = None
+    use_lyra: bool | None = None
+    lyra_client_id: str | None = Field(default=None, max_length=100)
     provider: str | None = Field(default=None, pattern=r"^(openrouter)$")
     prompt_language: str | None = Field(default=None, pattern=r"^(en|es)$")
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -321,7 +299,6 @@ class AgentUpdate(BaseModel):
     transfer_number: str | None = Field(default=None, max_length=32)
     transfer_when: str | None = Field(default=None, max_length=600)
 
-
 class AgentOut(ORMModel):
     id: uuid.UUID
     client_id: uuid.UUID
@@ -336,6 +313,8 @@ class AgentOut(ORMModel):
     brief_dos: str
     brief_donts: str
     model: str
+    use_lyra: bool
+    lyra_client_id: str | None = None
     prompt_language: str
     temperature: float
     max_tokens: int
@@ -361,23 +340,19 @@ class AgentOut(ORMModel):
     updated_at: datetime
     client: ClientOut
 
-
 class AgentPromptOut(BaseModel):
     """The system prompt an agent sends, before per-message knowledge retrieval."""
 
     prompt: str
 
-
 class QAPairCreate(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     answer: str = Field(min_length=1, max_length=8000)
-
 
 class QAPairOut(ORMModel):
     id: uuid.UUID
     question: str
     answer: str
-
 
 class ModelCatalogOut(BaseModel):
     id: str
@@ -393,7 +368,6 @@ class ModelCatalogOut(BaseModel):
     badge: str = ""
     note: str = ""
 
-
 class DocumentOut(ORMModel):
     id: uuid.UUID
     filename: str
@@ -405,7 +379,6 @@ class DocumentOut(ORMModel):
     indexed_model: str | None = None
     chunk_count: int = 0
 
-
 class MediaAssetOut(ORMModel):
     id: uuid.UUID
     name: str
@@ -416,11 +389,9 @@ class MediaAssetOut(ORMModel):
     size_bytes: int
     created_at: datetime
 
-
 class MediaAssetUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     description: str | None = Field(default=None, max_length=300)
-
 
 class EmbeddingModelOut(BaseModel):
     id: str
@@ -430,10 +401,8 @@ class EmbeddingModelOut(BaseModel):
     input_price_per_1k: float
     note: str = ""
 
-
 class ConversationCreate(BaseModel):
     agent_id: uuid.UUID
-
 
 class ConversationOut(ORMModel):
     id: uuid.UUID
@@ -481,12 +450,10 @@ class ConversationOut(ORMModel):
     # from a click-to-chat ad. None otherwise.
     acquisition: dict | None = None
 
-
 class SourceOut(BaseModel):
     id: str
     filename: str
     excerpt: str = ""
-
 
 class AttachmentOut(ORMModel):
     id: uuid.UUID
@@ -494,7 +461,6 @@ class AttachmentOut(ORMModel):
     mime: str
     filename: str | None = None
     size_bytes: int = 0
-
 
 class MessageOut(ORMModel):
     id: uuid.UUID
@@ -517,7 +483,6 @@ class MessageOut(ORMModel):
     created_at: datetime
     attachments: list[AttachmentOut] = []
 
-
 class ConversationSummaryOut(BaseModel):
     """A conversation's summary for the team; ``stale`` when messages arrived after it."""
 
@@ -529,11 +494,9 @@ class ConversationSummaryOut(BaseModel):
     current_message_count: int = 0
     stale: bool = False
 
-
 class ConversationSummaryRequest(BaseModel):
     # The language the summary is written in: the reader's interface language.
     language: Literal["es", "en"] = "es"
-
 
 class PhoneCallOut(ORMModel):
     caller: str | None = None
@@ -543,12 +506,10 @@ class PhoneCallOut(ORMModel):
     cost_usd: float | None = None
     summary: str | None = None
 
-
 class ConversationDetail(ConversationOut):
     messages: list[MessageOut] = []
     # The call a phone conversation was; None on every other channel.
     phone_call: PhoneCallOut | None = None
-
 
 class ConversationInboxOut(BaseModel):
     id: uuid.UUID
@@ -566,39 +527,31 @@ class ConversationInboxOut(BaseModel):
     updated_at: datetime
     last_inbound_at: datetime | None = None
 
-
 class SendMessageRequest(BaseModel):
     content: str = Field(min_length=1, max_length=50000)
     # Reply quoting this earlier message of the conversation (swipe-to-reply).
     quoted_message_id: uuid.UUID | None = None
 
-
 class ReactionRequest(BaseModel):
     # Empty string removes the reaction.
     emoji: str = Field(default="", max_length=16)
 
-
 class ConversationModeUpdate(BaseModel):
     mode: str = Field(pattern=r"^(ai|human)$")
-
 
 class ConversationStatusUpdate(BaseModel):
     status: str = Field(pattern=r"^(open|resolved)$")
 
-
 class ConversationArchiveUpdate(BaseModel):
     archived: bool
-
 
 class ConversationSelection(BaseModel):
     """Which archived conversations to delete; none means all of them."""
 
     ids: list[uuid.UUID] | None = None
 
-
 class BulkResult(BaseModel):
     count: int
-
 
 class ClientDeletionPreview(BaseModel):
     """What goes with the client, so the person deleting it sees it first."""
@@ -609,12 +562,10 @@ class ClientDeletionPreview(BaseModel):
     contacts: int = 0
     portal_users: int = 0
 
-
 class ConversationAssignmentUpdate(BaseModel):
     # The portal user who takes the conversation. Letting go of it means
     # returning it to the AI, not leaving it without an owner.
     assignee_id: uuid.UUID | None = None
-
 
 class PortalMemberOut(BaseModel):
     id: uuid.UUID
@@ -622,13 +573,11 @@ class PortalMemberOut(BaseModel):
     email: str
     availability: str = "online"
 
-
 class TeamMemberOut(BaseModel):
     id: uuid.UUID
     name: str
     email: str
     availability: str = "online"
-
 
 class TeamOut(BaseModel):
     id: uuid.UUID
@@ -641,7 +590,6 @@ class TeamOut(BaseModel):
     open_count: int = 0
     unassigned_count: int = 0
 
-
 class TeamUpsert(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=500)
@@ -650,10 +598,8 @@ class TeamUpsert(BaseModel):
     is_default: bool = False
     member_ids: list[uuid.UUID] = []
 
-
 class ConversationTeamUpdate(BaseModel):
     team_id: uuid.UUID | None = None
-
 
 class EscalationRuleIn(BaseModel):
     # WHEN, in the business's words; the model evaluates it contextually.
@@ -662,7 +608,6 @@ class EscalationRuleIn(BaseModel):
     team_id: uuid.UUID | None = None
     assignee_id: uuid.UUID | None = None
     is_active: bool = True
-
 
 class EscalationRuleOut(BaseModel):
     id: uuid.UUID
@@ -676,7 +621,6 @@ class EscalationRuleOut(BaseModel):
     # The destination was deleted; the rule no longer routes anywhere.
     broken: bool = False
 
-
 class EscalationConfigIn(BaseModel):
     # Destination of the built-in triggers; at most one of the two. Both empty
     # falls back to the channel's tray, then the default tray.
@@ -686,7 +630,6 @@ class EscalationConfigIn(BaseModel):
     builtin_enabled: bool = True
     rules: list[EscalationRuleIn] = []
 
-
 class EscalationConfigOut(BaseModel):
     default_team_id: uuid.UUID | None = None
     default_team_name: str | None = None
@@ -695,10 +638,8 @@ class EscalationConfigOut(BaseModel):
     builtin_enabled: bool = True
     rules: list[EscalationRuleOut] = []
 
-
 class PortalAvailabilityUpdate(BaseModel):
     availability: str = Field(pattern=r"^(online|away)$")
-
 
 class PortalChannelOut(BaseModel):
     id: uuid.UUID | None = None
@@ -712,12 +653,10 @@ class PortalChannelOut(BaseModel):
     username: str | None = None
     capabilities: dict[str, bool] | None = None
 
-
 class TemplateHeaderOut(BaseModel):
     format: str
     text: str = ""
     parameters: list[str] = []
-
 
 class TemplateButtonOut(BaseModel):
     type: str
@@ -727,7 +666,6 @@ class TemplateButtonOut(BaseModel):
     example: str = ""
     # Takes a value at send time: a URL suffix or the code to copy.
     dynamic: bool = False
-
 
 class TemplateOut(BaseModel):
     id: str | None = None
@@ -746,13 +684,11 @@ class TemplateOut(BaseModel):
     variables: int = 0
     rejected_reason: str | None = None
 
-
 class TemplateHeaderIn(BaseModel):
     format: str = Field(default="NONE", pattern=r"^(NONE|TEXT|IMAGE|VIDEO|DOCUMENT|LOCATION)$")
     text: str = Field(default="", max_length=60)
     # The sample handle from the upload endpoint, for media headers.
     handle: str = Field(default="", max_length=4096)
-
 
 class TemplateButtonIn(BaseModel):
     type: str = Field(pattern=r"^(QUICK_REPLY|URL|PHONE_NUMBER|COPY_CODE)$")
@@ -761,7 +697,6 @@ class TemplateButtonIn(BaseModel):
     phone_number: str = Field(default="", max_length=32)
     # The URL suffix example or the copy code example.
     example: str = Field(default="", max_length=64)
-
 
 class TemplateCreate(BaseModel):
     name: str = Field(min_length=1, max_length=512)
@@ -774,17 +709,14 @@ class TemplateCreate(BaseModel):
     # One example per variable, by its name (or number).
     examples: dict[str, str] = {}
 
-
 class TemplateSampleOut(BaseModel):
     handle: str
-
 
 class TemplateLocation(BaseModel):
     latitude: float
     longitude: float
     name: str = Field(default="", max_length=120)
     address: str = Field(default="", max_length=240)
-
 
 class TemplateSend(BaseModel):
     name: str = Field(min_length=1, max_length=512)
@@ -797,7 +729,6 @@ class TemplateSend(BaseModel):
     # One slot per button; only the dynamic ones are read.
     button_values: list[str] = Field(default_factory=list, max_length=10)
 
-
 class ReportDay(BaseModel):
     date: date
     started: int = 0
@@ -806,11 +737,9 @@ class ReportDay(BaseModel):
     ai_replies: int = 0
     human_replies: int = 0
 
-
 class ReportChannelRow(BaseModel):
     channel: str
     started: int
-
 
 class ReportAgentRow(BaseModel):
     name: str
@@ -818,7 +747,6 @@ class ReportAgentRow(BaseModel):
     replies: int = 0
     assigned: int = 0
     open_now: int = 0
-
 
 class PortalReport(BaseModel):
     started: int
@@ -836,7 +764,6 @@ class PortalReport(BaseModel):
     by_day: list[ReportDay]
     by_channel: list[ReportChannelRow]
     by_agent: list[ReportAgentRow]
-
 
 class TemplateWebhookOut(BaseModel):
     id: uuid.UUID
@@ -856,13 +783,11 @@ class TemplateWebhookOut(BaseModel):
     last_used_at: datetime | None = None
     created_at: datetime
 
-
 class TemplateWebhookCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     channel_id: uuid.UUID
     template_name: str = Field(min_length=1, max_length=512)
     template_language: str = Field(min_length=2, max_length=10)
-
 
 class TemplateWebhookUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
@@ -870,7 +795,6 @@ class TemplateWebhookUpdate(BaseModel):
     template_name: str | None = Field(default=None, min_length=1, max_length=512)
     template_language: str | None = Field(default=None, min_length=2, max_length=10)
     is_enabled: bool | None = None
-
 
 class TemplateWebhookCall(BaseModel):
     """What a caller posts to a template webhook."""
@@ -891,7 +815,6 @@ class TemplateWebhookCall(BaseModel):
     # A retry carrying the same key answers with the first send's result.
     idempotency_key: str = Field(default="", max_length=120)
 
-
 class TemplateWebhookResult(BaseModel):
     conversation_id: uuid.UUID
     message_id: uuid.UUID
@@ -902,23 +825,19 @@ class TemplateWebhookResult(BaseModel):
     duplicate: bool = False
     text: str = ""
 
-
 class CannedResponseOut(ORMModel):
     id: uuid.UUID
     shortcut: str
     content: str
     updated_at: datetime
 
-
 class CannedResponseCreate(BaseModel):
     shortcut: str = Field(min_length=1, max_length=60, pattern=r"^[a-z0-9_-]+$")
     content: str = Field(min_length=1, max_length=4000)
 
-
 class CannedResponseUpdate(BaseModel):
     shortcut: str | None = Field(default=None, min_length=1, max_length=60, pattern=r"^[a-z0-9_-]+$")
     content: str | None = Field(default=None, min_length=1, max_length=4000)
-
 
 class ConversationStart(BaseModel):
     # whatsapp_cloud needs a template; whatsapp (QR) takes free text.
@@ -928,7 +847,6 @@ class ConversationStart(BaseModel):
     template: TemplateSend | None = None
     text: str | None = Field(default=None, max_length=4000)
 
-
 class ContactCreate(BaseModel):
     name: str = Field(default="", max_length=180)
     phone: str = Field(min_length=7, max_length=40)
@@ -937,7 +855,6 @@ class ContactCreate(BaseModel):
     # Custom field values by key; only keys the client defined are kept.
     attributes: dict[str, str] = Field(default_factory=dict)
 
-
 class ContactUpdate(BaseModel):
     name: str | None = Field(default=None, max_length=180)
     phone: str | None = Field(default=None, min_length=7, max_length=40)
@@ -945,7 +862,6 @@ class ContactUpdate(BaseModel):
     notes: str | None = Field(default=None, max_length=5000)
     # The whole set at once; an empty value drops the key.
     attributes: dict[str, str] | None = None
-
 
 class ContactFieldIn(BaseModel):
     """A custom contact field of a client. The key is what the agent and the
@@ -957,12 +873,10 @@ class ContactFieldIn(BaseModel):
     kind: str = Field(default="text", pattern="^(" + "|".join(FIELD_KINDS) + ")$")
     description: str = Field(default="", max_length=1000)
 
-
 class ContactFieldUpdate(BaseModel):
     label: str | None = Field(default=None, min_length=1, max_length=80)
     kind: str | None = Field(default=None, pattern="^(" + "|".join(FIELD_KINDS) + ")$")
     description: str | None = Field(default=None, max_length=1000)
-
 
 class ContactFieldOut(BaseModel):
     id: uuid.UUID | None = None
@@ -974,7 +888,6 @@ class ContactFieldOut(BaseModel):
     builtin: bool = False
     # Contacts of the client holding a value (custom fields only).
     contact_count: int = 0
-
 
 class CaptureFieldIn(BaseModel):
     field_key: str = Field(pattern=FIELD_KEY_PATTERN, max_length=60)
@@ -989,7 +902,6 @@ class CaptureFieldIn(BaseModel):
             raise ValueError(f"Unknown channel: {', '.join(unknown)}")
         return list(dict.fromkeys(value))
 
-
 class CaptureFieldOut(BaseModel):
     field_key: str
     label: str
@@ -998,13 +910,11 @@ class CaptureFieldOut(BaseModel):
     builtin: bool = False
     channels: list[str] = Field(default_factory=list)
 
-
 class CaptureConfigIn(BaseModel):
     """The whole ordered list at once, like the escalation rules."""
 
     enabled: bool = False
     fields: list[CaptureFieldIn] = Field(default_factory=list, max_length=30)
-
 
 class CaptureConfigOut(BaseModel):
     enabled: bool = False
@@ -1012,7 +922,6 @@ class CaptureConfigOut(BaseModel):
     # Everything the agent could ask for: built-ins plus the client's fields.
     available: list[ContactFieldOut] = Field(default_factory=list)
     channels: list[str] = Field(default_factory=lambda: list(CAPTURE_CHANNELS))
-
 
 class FollowUpConfigIn(BaseModel):
     """How an agent's conversations end: whether it may resolve a case itself,
@@ -1031,12 +940,10 @@ class FollowUpConfigIn(BaseModel):
     # Empty means every channel.
     channels: list[str] = Field(default_factory=list, max_length=10)
 
-
 class FollowUpConfigOut(FollowUpConfigIn):
     available_channels: list[str] = Field(default_factory=list)
     min_minutes: int
     max_minutes: int
-
 
 class ContactTagOut(BaseModel):
     id: uuid.UUID
@@ -1048,11 +955,9 @@ class ContactTagOut(BaseModel):
     route_assignee_id: uuid.UUID | None = None
     route_assignee_name: str | None = None
 
-
 class ContactTagCreate(BaseModel):
     name: str = Field(min_length=1, max_length=40)
     color: str | None = Field(default=None, max_length=20)
-
 
 class ContactTagUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=40)
@@ -1062,10 +967,8 @@ class ContactTagUpdate(BaseModel):
     route_team_id: uuid.UUID | None = None
     route_assignee_id: uuid.UUID | None = None
 
-
 class ContactTagsSet(BaseModel):
     tag_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)
-
 
 class ContactOut(BaseModel):
     id: uuid.UUID
@@ -1082,16 +985,13 @@ class ContactOut(BaseModel):
     last_activity_at: datetime | None = None
     blocked_at: datetime | None = None
 
-
 class ContactBlockUpdate(BaseModel):
     blocked: bool
-
 
 class ContactMergeRequest(BaseModel):
     # The surviving contact; the one addressed by the URL is folded into it
     # and deleted.
     primary_contact_id: uuid.UUID
-
 
 class ContactImportError(BaseModel):
     # 1-based line number in the file, header included, so it matches what
@@ -1103,7 +1003,6 @@ class ContactImportError(BaseModel):
     # email_invalid, duplicate_in_file, name_too_long, notes_too_long.
     reason: str
 
-
 class ContactImportResult(BaseModel):
     created: int = 0
     updated: int = 0
@@ -1112,7 +1011,6 @@ class ContactImportResult(BaseModel):
     # Rows that were neither imported nor rejected because the file hit the
     # row limit; zero unless the file is oversized.
     truncated: int = 0
-
 
 class PortalInboxSummary(BaseModel):
     open: int = 0
@@ -1124,11 +1022,9 @@ class PortalInboxSummary(BaseModel):
     mine: int = 0
     unassigned: int = 0
 
-
 class PortalInboxMine(BaseModel):
     id: uuid.UUID
     title: str
-
 
 class PortalInboxOut(BaseModel):
     """One refresh of the portal inbox: the page of conversations the filters
@@ -1140,11 +1036,9 @@ class PortalInboxOut(BaseModel):
     summary: PortalInboxSummary
     mine: list[PortalInboxMine] = []
 
-
 class PortalLoginRequest(BaseModel):
     email: EmailStr
     password: str
-
 
 class PortalPublicOut(BaseModel):
     client_name: str
@@ -1154,7 +1048,6 @@ class PortalPublicOut(BaseModel):
     agency_brand_color: str
     agency_logo_url: str | None
     client_logo_url: str | None = None
-
 
 class PortalSessionOut(BaseModel):
     client_id: uuid.UUID
@@ -1169,7 +1062,6 @@ class PortalSessionOut(BaseModel):
     role: str | None = None
     permissions: list[str] = []
 
-
 class DashboardOut(BaseModel):
     clients: int
     active_clients: int
@@ -1180,23 +1072,19 @@ class DashboardOut(BaseModel):
     connected_channels: int
     recent_agents: list[AgentSummary]
 
-
 class DailyPoint(BaseModel):
     date: str
     count: int
-
 
 class TopAgent(BaseModel):
     id: uuid.UUID
     name: str
     conversations: int
 
-
 class ModelUsage(BaseModel):
     model: str
     input_tokens: int
     output_tokens: int
-
 
 class ReportTotals(BaseModel):
     cost_usd: float
@@ -1208,7 +1096,6 @@ class ReportTotals(BaseModel):
     # Replies whose cost the provider did not report, priced at list price.
     estimated_replies: int = 0
 
-
 class ReportGroup(BaseModel):
     id: str | None
     name: str
@@ -1217,12 +1104,10 @@ class ReportGroup(BaseModel):
     output_tokens: int
     cost_usd: float
 
-
 class CostReportDay(BaseModel):
     date: str
     replies: int
     cost_usd: float
-
 
 class CostReport(BaseModel):
     totals: ReportTotals
@@ -1231,7 +1116,6 @@ class CostReport(BaseModel):
     by_model: list[ReportGroup]
     by_day: list[CostReportDay]
     tz: str
-
 
 class ReportReply(BaseModel):
     id: uuid.UUID
@@ -1259,11 +1143,9 @@ class ReportReply(BaseModel):
     # "reply" or "summary"; see UsageRecord.purpose.
     purpose: str = "reply"
 
-
 class RepliesPage(BaseModel):
     items: list[ReportReply]
     total: int
-
 
 class DashboardMetrics(BaseModel):
     messages: int
@@ -1275,11 +1157,9 @@ class DashboardMetrics(BaseModel):
     tokens_out: int
     usage_by_model: list[ModelUsage]
 
-
 class WhatsAppChannelUpdate(BaseModel):
     agent_id: uuid.UUID
     label: str | None = Field(default=None, max_length=80)
-
 
 class WhatsAppChannelOut(ORMModel):
     id: uuid.UUID
@@ -1297,10 +1177,8 @@ class WhatsAppChannelOut(ORMModel):
     created_at: datetime
     updated_at: datetime
 
-
 class WhatsAppInternalAuth(BaseModel):
     auth_state: dict
-
 
 class WhatsAppInternalStatus(BaseModel):
     status: str = Field(pattern=r"^(disconnected|connecting|qr|connected|reconnecting|error)$")
@@ -1308,7 +1186,6 @@ class WhatsAppInternalStatus(BaseModel):
     display_name: str | None = None
     qr_code: str | None = None
     error: str | None = None
-
 
 class WidgetAppearance(BaseModel):
     """What a web chat shows before the visitor writes and how it looks. Every
@@ -1338,7 +1215,6 @@ class WidgetAppearance(BaseModel):
     def drop_blank_and_repeated(cls, value: list[str]) -> list[str]:
         return list(dict.fromkeys(item for item in value if item))
 
-
 class WidgetChannelUpdate(BaseModel):
     agent_id: uuid.UUID
     is_enabled: bool = True
@@ -1348,7 +1224,6 @@ class WidgetChannelUpdate(BaseModel):
     # Left out, the stored one stays: a caller that only changes the agent
     # must not reset how the chat looks.
     appearance: WidgetAppearance | None = None
-
 
 class WidgetChannelOut(ORMModel):
     id: uuid.UUID
@@ -1363,7 +1238,6 @@ class WidgetChannelOut(ORMModel):
     created_at: datetime
     updated_at: datetime
 
-
 class WidgetConfigOut(BaseModel):
     title: str
     greeting: str
@@ -1375,11 +1249,9 @@ class WidgetConfigOut(BaseModel):
     # otherwise the agency logo.
     logo_url: str | None = None
 
-
 class WidgetMessageIn(BaseModel):
     session_id: str = Field(min_length=1, max_length=120)
     content: str = Field(min_length=1, max_length=8000)
-
 
 class WidgetMessageOut(BaseModel):
     id: uuid.UUID | None = None
@@ -1390,7 +1262,6 @@ class WidgetMessageOut(BaseModel):
     # "ai", "human" or "visitor": lets the widget label a person's reply.
     sender_type: str | None = None
     sender_name: str | None = None
-
 
 class WidgetReply(BaseModel):
     mode: str
@@ -1405,14 +1276,12 @@ class WidgetReply(BaseModel):
     # "previous chats" list.
     previous: list["WidgetCaseOut"] = []
 
-
 class WidgetCaseOut(BaseModel):
     id: uuid.UUID
     title: str
     created_at: datetime
     resolved_at: datetime | None = None
     message_count: int = 0
-
 
 class WhatsAppInbound(BaseModel):
     external_message_id: str = Field(min_length=1, max_length=255)
@@ -1427,14 +1296,12 @@ class WhatsAppInbound(BaseModel):
     # External id of the message the visitor replied to (swipe-to-reply).
     quoted_external_id: str | None = Field(default=None, max_length=255)
 
-
 class WhatsAppInboundReaction(BaseModel):
     remote_jid: str = Field(min_length=1, max_length=255)
     # External id of the message the visitor reacted to.
     target_external_id: str = Field(min_length=1, max_length=255)
     # Empty string removes the reaction.
     emoji: str = Field(default="", max_length=16)
-
 
 class WhatsAppInboundResult(BaseModel):
     accepted: bool
@@ -1445,11 +1312,9 @@ class WhatsAppInboundResult(BaseModel):
     # External id of the visitor message the reply quotes (swipe-to-reply).
     quote_external_id: str | None = None
 
-
 class WhatsAppOutboundConfirm(BaseModel):
     message_id: uuid.UUID
     external_message_id: str = Field(min_length=1, max_length=255)
-
 
 class WhatsAppOutgoing(BaseModel):
     external_message_id: str = Field(min_length=1, max_length=255)
@@ -1464,7 +1329,6 @@ class WhatsAppOutgoing(BaseModel):
         if value is not None and value.utcoffset() is None:
             raise ValueError("The message timestamp must include a timezone")
         return value
-
 
 class ConversationReportRow(BaseModel):
     """One conversation in the reports list: state, who handled it, timing
@@ -1499,7 +1363,6 @@ class ConversationReportRow(BaseModel):
     # The ad referral the case started from, as stored: one string per key.
     acquisition: dict[str, str] | None = None
 
-
 class ConversationReportSummary(BaseModel):
     conversations: int = 0
     contacts: int = 0
@@ -1513,22 +1376,18 @@ class ConversationReportSummary(BaseModel):
     resolution_s: float | None = None
     human_wait_s: float | None = None
 
-
 class ConversationReportPage(BaseModel):
     items: list[ConversationReportRow]
     total: int
     summary: ConversationReportSummary
 
-
 class ConversationFacetValue(BaseModel):
     value: str
     count: int
 
-
 class ConversationFacet(BaseModel):
     key: str
     values: list[ConversationFacetValue]
-
 
 class ConversationFacets(BaseModel):
     with_ad: int

@@ -25,7 +25,6 @@ TOOL_FAILURE_RULE = (
     "available right now and that they can try again later."
 )
 
-
 def _with_tool_rules(messages: list[dict]) -> list[dict]:
     amended = list(messages)
     for index, message in enumerate(amended):
@@ -33,7 +32,6 @@ def _with_tool_rules(messages: list[dict]) -> list[dict]:
             amended[index] = {**message, "content": f"{message['content']}\n\n{TOOL_FAILURE_RULE}"}
             return amended
     return [{"role": "system", "content": TOOL_FAILURE_RULE}, *amended]
-
 
 async def run_completion(
     db: Session,
@@ -50,9 +48,19 @@ async def run_completion(
     """``model`` overrides the agent's for this completion (a phone line thinks
     with a lighter one than the chat)."""
     model = (model or agent.model).strip()
+    started = time.perf_counter()
+    # LYRA Toggle: bypass OpenRouter tool-loop, go straight to Gateway.
+    # Dify handles its own tools - OpenRouter specs would break the Gateway call.
+    if getattr(agent, "use_lyra", False):
+        completion = await chat_completion(
+            agent.provider, base_url, api_key, model, messages,
+            temperature=temperature, max_tokens=max_tokens,
+            use_lyra=True, lyra_client_id=getattr(agent, "lyra_client_id", "") or "",
+        )
+        completion.duration_ms = int((time.perf_counter() - started) * 1000)
+        return completion
     rows = db.scalars(select(AgentTool).where(AgentTool.agent_id == agent.id, AgentTool.enabled.is_(True))).all()
     specs = build_tool_specs(list(rows)) + list(extra_specs or [])
-    started = time.perf_counter()
     if not specs:
         completion = await chat_completion(agent.provider, base_url, api_key, model, messages, temperature=temperature, max_tokens=max_tokens)
     else:
@@ -68,4 +76,3 @@ async def run_completion(
             ) from exc
     completion.duration_ms = int((time.perf_counter() - started) * 1000)
     return completion
-

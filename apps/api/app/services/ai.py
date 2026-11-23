@@ -6,6 +6,7 @@ the cost of the call, so a reply knows what it cost without a price table.
 """
 
 import logging
+import os
 from dataclasses import dataclass, field
 
 import httpx
@@ -13,10 +14,8 @@ from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
 
-
 # Attribution headers OpenRouter reads to label the app in its logs.
 APP_HEADERS = {"HTTP-Referer": "https://github.com/sarrazola/openlivery", "X-Title": "OpenLivery"}
-
 
 @dataclass
 class Usage:
@@ -38,7 +37,6 @@ class Usage:
             self.reasoning_tokens + other.reasoning_tokens,
             cost,
         )
-
 
 @dataclass
 class Completion:
@@ -65,12 +63,10 @@ class Completion:
     # them as attachments after the text reply.
     attachments: list = field(default_factory=list)
 
-
 # Substrings in a provider's 400 error that mean a sampling parameter is not
 # accepted (e.g. reasoning models that refuse temperature). When seen, we retry
 # once without those params.
 _SAMPLING_PARAM_HINTS = ("temperature", "max_tokens", "max_output_tokens", "max_completion_tokens", "unsupported", "not supported")
-
 
 async def chat_completion(
     provider: str,
@@ -81,12 +77,27 @@ async def chat_completion(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    use_lyra: bool = False,
+    lyra_client_id: str | None = None,
 ) -> Completion:
     """Generate a reply through ``{base_url}/chat/completions``.
 
     ``provider`` names the registry entry the credentials came from; every
     supported provider speaks the same dialect, so it does not change the call.
     """
+    # LYRA Toggle: when agent.use_lyra is True, go to Gateway, not OpenRouter.
+    # Model stays GPT-6 Luna in UI and is ignored - Gateway uses lyra_client_id.
+    # Old lyra- model check kept as fallback so existing agents keep working.
+    if use_lyra or model.startswith("lyra-"):
+        gateway_url = os.getenv("LYRA_GATEWAY_URL", "http://host.docker.internal:5001/v1")
+        gateway_token = os.getenv("LYRA_GATEWAY_TOKEN") or api_key
+        if lyra_client_id:
+            gateway_model = f"lyra-{lyra_client_id.strip()}"
+        elif model.startswith("lyra-"):
+            gateway_model = model
+        else:
+            gateway_model = model
+        return await _chat_completions(gateway_url, gateway_token, gateway_model, messages, temperature, max_tokens)
     try:
         return await _chat_completions(base_url, api_key, model, messages, temperature, max_tokens)
     except HTTPException:
@@ -97,14 +108,11 @@ async def chat_completion(
             detail="Could not get a valid response from the AI provider. Check the API key and the model.",
         ) from exc
 
-
 def chat_url(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/chat/completions"
 
-
 def auth_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", **APP_HEADERS}
-
 
 def sampling_params(temperature: float | None, max_tokens: int | None) -> dict:
     sampling: dict = {}
@@ -113,7 +121,6 @@ def sampling_params(temperature: float | None, max_tokens: int | None) -> dict:
     if max_tokens is not None:
         sampling["max_tokens"] = max_tokens
     return sampling
-
 
 async def _chat_completions(base_url, api_key, model, messages, temperature, max_tokens) -> Completion:
     payload = {
@@ -125,7 +132,6 @@ async def _chat_completions(base_url, api_key, model, messages, temperature, max
     }
     data = await post_completion(chat_url(base_url), auth_headers(api_key), payload, sampling_params(temperature, max_tokens))
     return completion_from(extract_chat_text(data), read_usage(data), data)
-
 
 def is_synthetic_reply(data: dict) -> bool:
     """A 200 that carries text but no usage and no tool calls was not
@@ -146,7 +152,6 @@ def is_synthetic_reply(data: dict) -> bool:
         content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
     return bool((content or "").strip())
 
-
 def _log_synthetic(data: dict, attempt: int) -> None:
     choice = (data.get("choices") or [{}])[0] if isinstance(data.get("choices"), list) else {}
     logger.warning(
@@ -154,7 +159,6 @@ def _log_synthetic(data: dict, attempt: int) -> None:
         attempt, data.get("provider"), data.get("id"), choice.get("finish_reason"), choice.get("native_finish_reason"),
         data.get("error"), choice.get("error"), str(chat_message(data).get("content") or "")[:120],
     )
-
 
 async def post_completion(url: str, headers: dict, base_payload: dict, sampling: dict, post=None) -> dict:
     """``_post_json`` plus one retry when the answer was not a generation.
@@ -170,7 +174,6 @@ async def post_completion(url: str, headers: dict, base_payload: dict, sampling:
         return retry
     return data
 
-
 def completion_from(text: str, usage: Usage, data: dict, tool_calls: list[dict] | None = None) -> Completion:
     return Completion(
         text,
@@ -183,7 +186,6 @@ def completion_from(text: str, usage: Usage, data: dict, tool_calls: list[dict] 
         served_by=str(data.get("provider") or ""),
         generation_id=str(data.get("id") or ""),
     )
-
 
 def read_usage(data: dict) -> Usage:
     """The usage block of a chat completion, cost included.
@@ -215,7 +217,6 @@ def read_usage(data: dict) -> Usage:
         cost_usd=cost_usd,
     )
 
-
 async def _post_json(url: str, headers: dict, base_payload: dict, sampling: dict) -> dict:
     async with httpx.AsyncClient(timeout=90) as client:
         response = await client.post(url, headers=headers, json={**base_payload, **sampling})
@@ -225,11 +226,9 @@ async def _post_json(url: str, headers: dict, base_payload: dict, sampling: dict
         raise HTTPException(status_code=502, detail=f"The AI provider responded with an error: {_safe_provider_error(response)}")
     return response.json()
 
-
 def chat_message(data: dict) -> dict:
     """The assistant message of a chat completion (first choice)."""
     return data["choices"][0].get("message") or {}
-
 
 def extract_chat_text(data: dict) -> str:
     """Pull the assistant text out of a chat completion result."""
@@ -242,7 +241,6 @@ def extract_chat_text(data: dict) -> str:
         raise ValueError("empty response")
     return text
 
-
 def _is_sampling_param_error(response: httpx.Response) -> bool:
     message = _safe_provider_error(response).lower()
     # "requires more credits, or fewer max_tokens" is a balance problem, not a
@@ -250,7 +248,6 @@ def _is_sampling_param_error(response: httpx.Response) -> bool:
     if "credits" in message:
         return False
     return any(hint in message for hint in _SAMPLING_PARAM_HINTS)
-
 
 def _safe_provider_error(response: httpx.Response) -> str:
     try:
@@ -261,7 +258,6 @@ def _safe_provider_error(response: httpx.Response) -> str:
     except ValueError:
         pass
     return f"HTTP {response.status_code}"
-
 
 async def test_provider(provider: str, base_url: str, api_key: str) -> dict:
     """Verify a key by asking the provider about it.

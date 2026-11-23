@@ -7,22 +7,17 @@ from sqlalchemy.orm import object_session, Mapped, mapped_column, relationship
 
 from .database import Base
 
-
 def new_uuid() -> uuid.UUID:
     return uuid.uuid4()
-
 
 def new_public_id() -> str:
     return uuid.uuid4().hex
 
-
 def new_domain_token() -> str:
     return uuid.uuid4().hex
 
-
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
-
 
 class Agency(Base):
     __tablename__ = "agencies"
@@ -41,7 +36,6 @@ class Agency(Base):
     def logo_url(self) -> str | None:
         return f"/api/agency/logo?v={int(self.created_at.timestamp())}" if self.logo_data else None
 
-
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (UniqueConstraint("email", name="uq_users_email"),)
@@ -55,7 +49,6 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     agency: Mapped[Agency] = relationship(back_populates="users")
-
 
 class Client(Base):
     __tablename__ = "clients"
@@ -111,7 +104,6 @@ class Client(Base):
     def logo_url(self) -> str | None:
         return f"/api/clients/{self.id}/logo?v={int(self.updated_at.timestamp())}" if self.logo_mime else None
 
-
 class ProviderCredential(Base):
     """One AI provider API key per agency (bring your own key). provider names
     a registry entry ("openrouter"); the base URL is resolved from it."""
@@ -128,7 +120,6 @@ class ProviderCredential(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
-
 
 class Agent(Base):
     __tablename__ = "agents"
@@ -165,6 +156,10 @@ class Agent(Base):
     # AI provider registry entry ("openrouter"); the agency's key for that provider is used.
     provider: Mapped[str] = mapped_column(String(30), default="openrouter", server_default="openrouter")
     model: Mapped[str] = mapped_column(String(180), default="")
+    # LYRA Toggle: when True, replies go through LYRA Gateway (Dify) instead of OpenRouter.
+    # lyra_client_id is the Gateway client id, e.g. "quiet-blade" -> model lyra-quiet-blade.
+    use_lyra: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    lyra_client_id: Mapped[str] = mapped_column(String(80), default="", server_default="")
     # The timezone lives on the client since 0041 (``Client.timezone``). The
     # ``agents.timezone`` column is still in the database, unmapped, so the
     # previous release keeps running while the migration is applied; a later
@@ -225,7 +220,7 @@ class Agent(Base):
     # models are not comparable, so chunks record theirs and a change reindexes.
     embedding_model: Mapped[str] = mapped_column(String(180), default="openai/text-embedding-3-small", server_default="openai/text-embedding-3-small")
     # What the agent answers, chosen when it is created: "chat" (messages on
-    # WhatsApp, Instagram, Messenger, the web) or "voice" (phone calls). A voice
+    # 【entity-WhatsApp¦canonical_name=WhatsApp】, 【entity-Instagram¦canonical_name=Instagram】, 【entity-Messenger¦canonical_name=Messenger】, the web) or "voice" (phone calls). A voice
     # agent speaks with ``voice_id`` and opens every call with ``greeting``;
     # it puts the caller through to ``transfer_number`` (E.164) when
     # ``transfer_when`` says so, or tells them someone will call back.
@@ -252,7 +247,6 @@ class Agent(Base):
         back_populates="agent", cascade="all, delete-orphan", order_by="AgentCaptureField.position"
     )
 
-
 class AgentCaptureField(Base):
     """One detail an agent asks the customer for and saves on the contact.
 
@@ -273,7 +267,6 @@ class AgentCaptureField(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     agent: Mapped["Agent"] = relationship(back_populates="capture_fields")
-
 
 class AgentTool(Base):
     """A custom tool the agent can call: a user-defined HTTP endpoint
@@ -311,9 +304,8 @@ class AgentTool(Base):
 
     agent: Mapped[Agent] = relationship(back_populates="tools")
 
-
 class WhatsAppChannel(Base):
-    """A WhatsApp number linked by QR. A client can have several, each bound to
+    """A 【entity-WhatsApp¦canonical_name=WhatsApp】 number linked by QR. A client can have several, each bound to
     an agent (the same agent may answer more than one)."""
 
     __tablename__ = "whatsapp_channels"
@@ -339,11 +331,10 @@ class WhatsAppChannel(Base):
     agent: Mapped[Agent] = relationship(back_populates="whatsapp_channels")
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="whatsapp_channel")
 
-
 class WhatsAppCloudChannel(Base):
-    """Official WhatsApp Business Cloud API channel (Meta Graph API). A client
+    """Official 【entity-WhatsApp¦canonical_name=WhatsApp】 Business Cloud API channel (【entity-Meta¦canonical_name=Meta】 Graph API). A client
     can have several numbers, next to its QR lines, each bound to an agent.
-    Credentials are provided manually (bring your own Meta app)."""
+    Credentials are provided manually (bring your own 【entity-Meta¦canonical_name=Meta】 app)."""
 
     __tablename__ = "whatsapp_cloud_channels"
 
@@ -359,14 +350,14 @@ class WhatsAppCloudChannel(Base):
     waba_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
     coexistence: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     coexistence_sync: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
-    # Meta's view of the number: quality rating (GREEN, YELLOW, RED) and the
+    # 【entity-Meta¦canonical_name=Meta】's view of the number: quality rating (GREEN, YELLOW, RED) and the
     # messaging limit tier (TIER_1K...). Read on refresh, kept current by the
     # phone_number_quality_update webhook.
     quality_rating: Mapped[str | None] = mapped_column(String(20), nullable=True)
     messaging_limit: Mapped[str | None] = mapped_column(String(30), nullable=True)
     encrypted_access_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     encrypted_app_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Token the owner pastes into their Meta app's webhook config; it must be
+    # Token the owner pastes into their 【entity-Meta¦canonical_name=Meta】 app's webhook config; it must be
     # re-displayable, so it is stored in plain text like portal_domain_token.
     webhook_verify_token: Mapped[str] = mapped_column(String(64), default=new_public_id, server_default="")
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -378,7 +369,6 @@ class WhatsAppCloudChannel(Base):
     client: Mapped[Client] = relationship(back_populates="whatsapp_cloud_channels")
     agent: Mapped[Agent] = relationship(back_populates="whatsapp_cloud_channels")
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="whatsapp_cloud_channel")
-
 
 class CallAccount(Base):
     """An agency's account at a service phone calls go through: ElevenLabs
@@ -413,7 +403,6 @@ class CallAccount(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
-
 class PhoneChannel(Base):
     """A phone number of the client that a voice agent answers. The number
     lives at the agency's carrier; ElevenLabs takes its calls with the agent's
@@ -446,7 +435,6 @@ class PhoneChannel(Base):
     client: Mapped[Client] = relationship()
     agent: Mapped[Agent] = relationship()
 
-
 class PhoneCall(Base):
     """One call on a phone line and the conversation it became. Filled while
     the call runs and completed by the report ElevenLabs sends at hang-up."""
@@ -469,7 +457,6 @@ class PhoneCall(Base):
     cost_usd: Mapped[float | None] = mapped_column(Numeric(12, 6), nullable=True)
     end_reason: Mapped[str | None] = mapped_column(String(180), nullable=True)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-
 
 class TemplateWebhook(Base):
     """An address another system posts to so an approved template goes out on
@@ -500,7 +487,6 @@ class TemplateWebhook(Base):
     client: Mapped[Client] = relationship()
     channel: Mapped[WhatsAppCloudChannel] = relationship()
 
-
 class TemplateWebhookDelivery(Base):
     """A send the caller named with an idempotency key, kept so a retry of the
     same request answers with the first result instead of sending again."""
@@ -518,7 +504,6 @@ class TemplateWebhookDelivery(Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column()
     message_id: Mapped[uuid.UUID] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
-
 
 class WhatsAppCoexistenceEvent(Base):
     """Durable imports and media enrichment, deduplicated before acknowledgement."""
@@ -538,7 +523,6 @@ class WhatsAppCoexistenceEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
 
-
 class AgentQA(Base):
     __tablename__ = "agent_qa"
 
@@ -550,7 +534,6 @@ class AgentQA(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     agent: Mapped[Agent] = relationship(back_populates="qa_pairs")
-
 
 class KnowledgeDocument(Base):
     __tablename__ = "knowledge_documents"
@@ -567,7 +550,6 @@ class KnowledgeDocument(Base):
     agent: Mapped[Agent] = relationship(back_populates="documents")
     chunks: Mapped[list["KnowledgeChunk"]] = relationship(back_populates="document", cascade="all, delete-orphan")
 
-
 class KnowledgeChunk(Base):
     __tablename__ = "knowledge_chunks"
 
@@ -583,7 +565,6 @@ class KnowledgeChunk(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
     document: Mapped[KnowledgeDocument] = relationship(back_populates="chunks")
-
 
 class AgentMediaAsset(Base):
     """A file the agent can send to a customer: a product photo, a catalog, a
@@ -611,7 +592,6 @@ class AgentMediaAsset(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
     agent: Mapped[Agent] = relationship(back_populates="media_assets")
-
 
 class UsageRecord(Base):
     __tablename__ = "usage_records"
@@ -643,8 +623,6 @@ class UsageRecord(Base):
     # included) or "summary" (a conversation summary a person asked for).
     purpose: Mapped[str] = mapped_column(String(20), default="reply", server_default="reply")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
-
-
 
 class WidgetChannel(Base):
     """The embeddable web chat, as a channel of the client like the WhatsApp
@@ -710,7 +688,6 @@ class Contact(Base):
         secondary="contact_tag_links", order_by="ContactTag.name", passive_deletes=True
     )
 
-
 # Colors a tag can be given without picking one: rotated so neighbours differ.
 # Any #rrggbb is accepted; these are the presets the palette offers.
 TAG_COLORS = (
@@ -718,7 +695,6 @@ TAG_COLORS = (
     "#f97316", "#84cc16", "#06b6d4", "#6366f1", "#a855f7", "#f43f5e", "#0ea5e9", "#10b981",
 )
 TAG_COLOR_PATTERN = r"^#[0-9a-f]{6}$"
-
 
 class ContactField(Base):
     """A custom detail a client keeps on its contacts, defined once per client
@@ -741,7 +717,6 @@ class ContactField(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
     client: Mapped[Client] = relationship(back_populates="contact_fields")
-
 
 class ContactTag(Base):
     """A label a client defines for its contacts (VIP, priority, ...)."""
@@ -766,14 +741,12 @@ class ContactTag(Base):
     route_team: Mapped["Team | None"] = relationship()
     route_assignee: Mapped["PortalUser | None"] = relationship()
 
-
 class ContactTagLink(Base):
     __tablename__ = "contact_tag_links"
 
     contact_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("contacts.id", ondelete="CASCADE"), primary_key=True)
     tag_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("contact_tags.id", ondelete="CASCADE"), primary_key=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
-
 
 class Conversation(Base):
     """One case with a contact: it opens with their first message and ends
@@ -938,7 +911,6 @@ class Conversation(Base):
     def channel_capabilities(self):
         return self._reply_policy().get("channel_capabilities")
 
-
 class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
@@ -996,7 +968,6 @@ class Message(Base):
         back_populates="message", cascade="all, delete-orphan", order_by="MessageAttachment.created_at"
     )
 
-
 class MessageAttachment(Base):
     """Original media file behind a chat message (image, voice note, document).
 
@@ -1053,7 +1024,6 @@ class PortalUser(Base):
 
     __table_args__ = (UniqueConstraint("client_id", "email", name="uq_portal_users_client_email"),)
 
-
 class CannedResponse(Base):
     """A saved reply the portal composer inserts through /shortcut.
 
@@ -1070,7 +1040,6 @@ class CannedResponse(Base):
     content: Mapped[str] = mapped_column(String(4000))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
-
 
 class Team(Base):
     """A named tray of people (sales, support, urgent) a conversation can be
@@ -1102,7 +1071,6 @@ class Team(Base):
 
     __table_args__ = (UniqueConstraint("client_id", "name", name="uq_teams_client_name"),)
 
-
 class EscalationRule(Base):
     """A business decision about where the AI sends a conversation: WHEN is a
     condition in natural language the model evaluates contextually, WHERE is a
@@ -1130,7 +1098,6 @@ class EscalationRule(Base):
     team: Mapped["Team | None"] = relationship()
     assignee: Mapped["PortalUser | None"] = relationship()
 
-
 class TeamMember(Base):
     """Membership of a portal user in a team. ``last_assigned_at`` is the
     round-robin state: the eligible member with the oldest value receives the
@@ -1150,7 +1117,6 @@ class TeamMember(Base):
     portal_user: Mapped["PortalUser"] = relationship(back_populates="team_memberships")
 
     __table_args__ = (UniqueConstraint("team_id", "portal_user_id", name="uq_team_members_team_user"),)
-
 
 class PushDevice(Base):
     """A phone that asked to be told when a conversation needs a person.
@@ -1181,7 +1147,6 @@ class PushDevice(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
     portal_user: Mapped["PortalUser | None"] = relationship(back_populates="devices")
-
 
 class SocialChannel(Base):
     """A professional Instagram account or Messenger Page assigned to a client.
@@ -1221,7 +1186,6 @@ class SocialChannel(Base):
     agent: Mapped[Agent] = relationship()
     client: Mapped[Client] = relationship(back_populates="social_channels")
 
-
 class SocialOAuthState(Base):
     """Short-lived, user-bound authorization state; credentials stay encrypted."""
 
@@ -1239,7 +1203,6 @@ class SocialOAuthState(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
-
 class ContactIdentity(Base):
     """An external person's identity scoped to the receiving account."""
 
@@ -1256,7 +1219,6 @@ class ContactIdentity(Base):
     username: Mapped[str | None] = mapped_column(String(180), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     contact: Mapped[Contact] = relationship()
-
 
 class SocialWebhookEvent(Base):
     """Durable, account-scoped webhook inbox. One row survives provider retries."""
@@ -1278,7 +1240,6 @@ class SocialWebhookEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-
 class SocialOutbox(Base):
     """One deliverable part of a stored message, with an explicit send outcome."""
 
@@ -1299,7 +1260,6 @@ class SocialOutbox(Base):
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
 
 class SocialHistoryImport(Base):
     """A resumable, bounded import of messages predating the connection."""

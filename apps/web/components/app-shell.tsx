@@ -6,7 +6,6 @@ import { ReactNode, useEffect, useLayoutEffect, useState } from "react";
 import { BarChart3, Bot, Building2, CreditCard, Inbox, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Settings, Sparkles, Wallet, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { useLanguage, type I18nKey } from "@/lib/i18n";
-import { CommunityLinks } from "@/components/community-links";
 import { UserMenu } from "@/components/user-menu";
 import { appShellExtensions } from "@/lib/extensions/app-shell";
 import type { User } from "@/types";
@@ -17,6 +16,7 @@ const navigation: { href: string; labelKey: I18nKey; icon: typeof LayoutDashboar
   { href: "/agents", labelKey: "nav.agents", icon: Bot },
   { href: "/inbox", labelKey: "nav.inbox", icon: Inbox },
   { href: "/reports", labelKey: "nav.reports", icon: BarChart3 },
+  { href: "/lyra-admin", labelKey: "nav.lyraAdmin", icon: Sparkles },
 ];
 // Settings closes the list, after whatever a deployment adds.
 const settingsEntry = { href: "/settings", labelKey: "nav.settings" as I18nKey, icon: Settings };
@@ -136,7 +136,6 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Link href={settingsEntry.href} className={pathname.startsWith(settingsEntry.href) ? "active" : ""} title={t(settingsEntry.labelKey)} onClick={() => setMobileOpen(false)}><settingsEntry.icon size={18} /><span>{t(settingsEntry.labelKey)}</span></Link>
         </nav>
         <div className="sidebar-bottom">
-          <CommunityLinks onNavigate={() => setMobileOpen(false)} />
           <UserMenu name={user.name} detail={user.email} onLogout={logout} />
         </div>
       </aside>

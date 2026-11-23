@@ -30,6 +30,8 @@ import { narrowModels, useAvailableModels } from "@/lib/use-available-models";
 import type { Agent, AgentTool, KnowledgeDocument, MediaAsset, QAPair, EmbeddingModelInfo, ScheduleSlot } from "@/types";
 
 type Tab = "basics" | "voice" | "knowledge" | "tools" | "playground";
+type LyraAgent = Agent & { use_lyra?: boolean; lyra_client_id?: string };
+type LyraClientsResponse = { client_id: string; name: string }[] | { clients: { client_id: string; name: string }[] };
 const TABS: Tab[] = ["basics", "voice", "knowledge", "tools", "playground"];
 
 export default function AgentDetailPage() {
@@ -43,6 +45,9 @@ export default function AgentDetailPage() {
   const [promptTokens, setPromptTokens] = useState<number | null>(null);
   const [provider, setProvider] = useState<string>(DEFAULT_PROVIDER);
   const [model, setModel] = useState("");
+  const [useLyra, setUseLyra] = useState(false);
+  const [lyraClientId, setLyraClientId] = useState("");
+  const [lyraClients, setLyraClients] = useState<{ client_id: string; name: string }[]>([]);
   const [temperature, setTemperature] = useState(0.7);
   const [maxTokens, setMaxTokens] = useState(2048);
   const [memoryLimit, setMemoryLimit] = useState(30);
@@ -83,6 +88,7 @@ export default function AgentDetailPage() {
     // What the model receives on every message, measured on the real prompt.
     api<{ prompt: string }>(`/agents/${id}/prompt`).then((r) => setPromptTokens(estimateTokens(r.prompt))).catch(() => setPromptTokens(null));
     setProvider(a.provider); setModel(a.model);
+    const lyra = a as LyraAgent; setUseLyra(lyra.use_lyra ?? false); setLyraClientId(lyra.lyra_client_id ?? "");
     setTemperature(a.temperature); setMaxTokens(a.max_tokens); setMemoryLimit(a.memory_limit); setPhoneHandoverMinutes(a.phone_handover_minutes); setReplyDelayMin(a.reply_delay_min_seconds); setReplyDelayMax(a.reply_delay_max_seconds);
     setImageEnabled(a.image_enabled); setImageModel(a.image_model || DEFAULT_IMAGE_MODEL);
     setSchedule({ enabled: a.schedule_enabled, slots: a.schedule_slots });
@@ -93,6 +99,7 @@ export default function AgentDetailPage() {
   const contextPct = Math.min(100, Math.round(((promptTokens ?? 0) / contextWindow) * 100));
   useEffect(() => { load(); }, [id]);
   useEffect(() => { api<EmbeddingModelInfo[]>("/catalog/embedding-models").then(setEmbeddingModels).catch(() => {}); }, []);
+  useEffect(() => { fetch("/lyra-api/clients").then((r) => r.json()).then((j) => setLyraClients(j.clients ?? [])).catch(() => {}); }, []);
 
   // Mirrors MAX_FULL_CONTEXT_CHARS in the backend: at or below this the whole
   // knowledge base is sent in full and embeddings are not used.
@@ -150,7 +157,7 @@ export default function AgentDetailPage() {
   async function saveConfig(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setBusy(true);
     const form = new FormData(event.currentTarget);
-    const payload = { name, instructions: form.get("instructions"), personality: form.get("personality"), brief_summary: form.get("brief_summary"), brief_products: form.get("brief_products"), brief_audience: form.get("brief_audience"), brief_policies: form.get("brief_policies"), brief_dos: form.get("brief_dos"), brief_donts: form.get("brief_donts"), provider, model, prompt_language: lang, temperature, max_tokens: maxTokens, memory_limit: memoryLimit, phone_handover_minutes: phoneHandoverMinutes, reply_delay_min_seconds: replyDelayMin, reply_delay_max_seconds: replyDelayMax, image_enabled: imageEnabled, image_model: imageModel, audio_enabled: audioEnabled, audio_model: audioModel, schedule_enabled: schedule.enabled, schedule_slots: schedule.slots };
+    const payload = { name, instructions: form.get("instructions"), personality: form.get("personality"), brief_summary: form.get("brief_summary"), brief_products: form.get("brief_products"), brief_audience: form.get("brief_audience"), brief_policies: form.get("brief_policies"), brief_dos: form.get("brief_dos"), brief_donts: form.get("brief_donts"), provider, model, use_lyra: useLyra, lyra_client_id: lyraClientId, prompt_language: lang, temperature, max_tokens: maxTokens, memory_limit: memoryLimit, phone_handover_minutes: phoneHandoverMinutes, reply_delay_min_seconds: replyDelayMin, reply_delay_max_seconds: replyDelayMax, image_enabled: imageEnabled, image_model: imageModel, audio_enabled: audioEnabled, audio_model: audioModel, schedule_enabled: schedule.enabled, schedule_slots: schedule.slots };
     try {
       setAgent(await api<Agent>(`/agents/${id}`, { method: "PATCH", body: JSON.stringify(payload) }));
       api<{ prompt: string }>(`/agents/${id}/prompt`).then((r) => setPromptTokens(estimateTokens(r.prompt))).catch(() => {});
@@ -183,7 +190,6 @@ export default function AgentDetailPage() {
       toast.success(updated.is_active ? t("agents.detail.publishedNotice") : t("agents.detail.unpublishedNotice"));
     } catch (err) { toast.error(messageFrom(err)); } finally { setBusy(false); }
   }
-
 
   async function upload(file: File | undefined) {
     if (!file) return;
@@ -303,6 +309,10 @@ export default function AgentDetailPage() {
       {agent.kind !== "voice" && <FollowUpEditor agentId={agent.id} />}
       {agent.kind !== "voice" && <AgentScheduleEditor enabled={schedule.enabled} slots={schedule.slots} timezone={agent.client.timezone} locale={lang} onChange={setSchedule} />}
       <section className="settings-section"><div className="settings-copy"><h3>{t("agents.detail.aiModelHeading")}</h3><p>{t("agents.detail.aiModelCopy")}</p></div><div className="settings-fields">
+        <div className="capability">
+          <label className="capability-head"><input type="checkbox" checked={useLyra} onChange={(e) => setUseLyra(e.target.checked)} /><span><strong>Use LYRA (Dify) instead of OpenRouter</strong><small>When ON, replies come from Dify via LYRA Gateway. OpenRouter model is ignored.</small></span></label>
+          {useLyra && <label>LYRA Client<select value={lyraClientId} onChange={(e) => setLyraClientId(e.target.value)}><option value="">Select LYRA client</option>{lyraClients.map((c) => <option key={c.client_id} value={c.client_id}>{c.client_id}</option>)}</select></label>}
+        </div>
         {agent.kind === "voice" ? <label>{t("agents.detail.modelLabel")}<VoiceModelPicker value={model} onChange={setModel} /></label> : <label>{t("agents.detail.modelLabel")}{(() => { const allowed = narrowModels(modelsFor(provider), available?.chat?.[provider]); const known = modelOptionsFor(provider).filter((item) => allowed.includes(item.id)); const ordered = [...known.filter((item) => item.recommended), ...known.filter((item) => !item.recommended)].map((item) => item.id); const options = [...ordered, ...allowed.filter((id) => !ordered.includes(id))]; const labels = Object.fromEntries(known.map((item) => [item.id, item.label])); const tierOf = (g: string) => g === "fast" ? t("agents.wizard.modelGroupFast") : g === "balanced" ? t("agents.wizard.modelGroupBalanced") : t("agents.wizard.modelGroupCapable"); const tags = Object.fromEntries(known.map((item) => [item.id, item.recommended ? t("agents.wizard.modelBadgeRecommended") : tierOf(item.group)])); return <Combobox value={model} onChange={setModel} options={options} labels={labels} tags={tags} placeholder={t("agents.detail.modelPlaceholder")} allowCustom />; })()}</label>}
         {agent.kind === "voice" && <span className="field-help">{t("phone.agent.modelHint")}</span>}
         <div className="context-bar"><div style={{ width: `${contextPct}%` }} /><small><Sparkles size={12} /> {t("agents.detail.promptTokens", { count: (promptTokens ?? 0).toLocaleString(lang) })} · {t("agents.detail.contextUsage", { count: (promptTokens ?? 0).toLocaleString(lang), total: contextWindow.toLocaleString(lang) })}</small></div>
@@ -328,7 +338,6 @@ export default function AgentDetailPage() {
       </div></section>
       <div className="sticky-save"><div className="sticky-left"><button type="button" className="button danger" onClick={() => { setDeleteError(null); setDeleteName(""); setDeleteOpen(true); }}><Trash2 size={16} /> {t("agents.detail.deleteAgent")}</button><span>{t("agents.detail.stickyNote")}</span></div><button className="button primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Save size={17} />} {t("agents.detail.saveConfig")}</button></div>
     </form>}
-
 
     {tab === "knowledge" && <div className="knowledge-stack">
       <section className="panel documents-panel"><div className="panel-head"><div><h3>{t("agents.detail.pdfHeading")}</h3><p>{t("agents.detail.pdfCopy")}</p></div></div>
