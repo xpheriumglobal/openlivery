@@ -2,14 +2,18 @@ from typing import Optional
 import csv
 import io
 import json
+import os
 import re
+import hashlib
+import hmac
 from datetime import date, datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, Header, Request, Cookie
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -18,20 +22,32 @@ from ..deps import get_current_user
 router = APIRouter(prefix="/leads", tags=["Leads"])
 
 STAGES = ["New", "Contacted", "Replied", "In Conversation", "Proposal", "Won", "Lost"]
-AGENCY = "default"  # v1: single agency. Filter kept so multi-agency later is 1 line.
-DEFAULT_CLIENT = "quiet-blade"  # only quiet-blade + rose exist, "default" fails FK
+AGENCY = "default"
+DEFAULT_CLIENT = "quiet-blade"
 SOURCE_OPTIONS = ["WEB", "INSTA", "FB", "WHATSAPP", "MANUAL", "OTHER"]
-import hashlib
-import hmac
-from fastapi import Header
-def get_tenant_from_api_key(
-    x_lyra_api_key: str | None = Header(default=None),
-    authorization: str | None = Header(default=None),
-    db: Session = Depends(get_db),
-) -> str:
-    token = (x_lyra_api_key or "").strip()
-    if not token and authorization:
-        token = authorization.replace("Bearer ", "").strip()
+
+# 2.6 - Webhook secrets from env, never hardcoded
+META_WEBHOOK_SECRET = os.getenv("META_WEBHOOK_SECRET") or os.getenv("WHATSAPP_WEBHOOK_SECRET") or ""
+DIFY_WEBHOOK_SECRET = os.getenv("DIFY_WEBHOOK_SECRET") or os.getenv("LYRA_WEBHOOK_SECRET") or ""
+
+# ---------- 2.2 Tenant helpers ----------
+
+def get_optional_user(request: Request):
+    # API key requests have no cookie - let tenant logic handle auth
+    if request.headers.get("x-lyra-api-key") or request.headers.get("authorization"):
+        return {"api_key_auth": True}
+    try:
+        return get_current_user(request)
+    except TypeError:
+        try:
+            return get_current_user()
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+def _tenant_from_key_str(db: Session, token: str) -> str:
+    token = (token or "").strip()
     if not token:
         raise HTTPException(status_code=401, detail="Missing API key")
     h = hashlib.sha256(token.encode()).hexdigest()
@@ -45,7 +61,75 @@ def get_tenant_from_api_key(
     db.commit()
     return row["client_id"]
 
-# Only these columns can be written via PATCH / batch-patch. Anything else is dropped, not interpolated into SQL.
+def get_tenant_from_api_key(
+    x_lyra_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> str:
+    token = (x_lyra_api_key or "").strip()
+    if not token and authorization:
+        token = authorization.replace("Bearer ", "").strip()
+    return _tenant_from_key_str(db, token)
+
+def _resolve_agency(
+    db: Session,
+    x_lyra_api_key: str | None = None,
+    authorization: str | None = None,
+    user: object | None = None,
+    require_auth: bool = True,
+) -> str:
+    # 2.2 - Key wins, never body. No key -> UI cookie -> AGENCY default
+    token = (x_lyra_api_key or "").strip()
+    if not token and authorization and authorization.startswith("Bearer "):
+        token = authorization.replace("Bearer ", "", 1).strip()
+    if token:
+        return _tenant_from_key_str(db, token)
+    if user is not None:
+        return AGENCY
+    if require_auth:
+        raise HTTPException(status_code=401, detail="Missing auth - API key or login required")
+    return AGENCY
+
+# ---------- 2.6 Webhook signature ----------
+
+def _verify_signature(body: bytes, signature: str | None, secret: str) -> bool:
+    if not secret or not signature:
+        return False
+    sig = signature.strip()
+    if sig.startswith("sha256="):
+        sig = sig[7:]
+    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+
+# ---------- 2.7 Idempotency via lyra.requests ----------
+
+def _get_idempotency(db: Session, agency: str, key: str):
+    if not key:
+        return None
+    try:
+        row = db.execute(
+            text("SELECT response_body FROM lyra.lead_idempotency WHERE agency_id = :a AND idempotency_key = :k LIMIT 1"),
+            {"a": agency, "k": key},
+        ).fetchone()
+        if row and row[0]:
+            return json.loads(row[0]) if isinstance(row[0], str) else row[0]
+    except Exception:
+        db.rollback()
+    return None
+
+def _save_idempotency(db: Session, agency: str, key: str, payload: dict):
+    if not key:
+        return
+    try:
+        db.execute(
+            text("INSERT INTO lyra.lead_idempotency (agency_id, idempotency_key, response_body) VALUES (:a, :k, :r) ON CONFLICT (agency_id, idempotency_key) DO NOTHING"),
+            {"a": agency, "k": key, "r": json.dumps(payload)},
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 ALLOWED_COLUMNS = {
     "contact_name", "name", "full_name",
     "phone", "contact_details", "email", "source",
@@ -53,21 +137,18 @@ ALLOWED_COLUMNS = {
     "follow_up_date", "follow_up_status",
     "inq_status", "inquiry_date", "problem_snapshot",
     "next_follow_up_date", "estimated_value", "notes", "preferred_slot",
-    "stage", "status",
+    "stage", "status", "opt_in", "opt_out",
 }
 DATE_FIELDS = {"inquiry_date", "follow_up_date", "next_follow_up_date"}
-# Column names must be safe identifiers, never raw user input
 _COL_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 def _row_to_dict(r) -> dict:
     d = dict(r._mapping) if hasattr(r, "_mapping") else dict(r)
-    # Normalize dates / decimals for JSON
     for k, v in list(d.items()):
         if isinstance(v, (datetime, date)):
             d[k] = v.isoformat()
         elif isinstance(v, Decimal):
             d[k] = float(v)
-    # Keep old + new fields in sync for callers, prefer non-empty value
     name_val = d.get("name") or d.get("full_name") or d.get("contact_name") or ""
     if name_val:
         d["name"] = name_val
@@ -81,16 +162,13 @@ def _row_to_dict(r) -> dict:
         d["status"] = d["stage"]
     if d.get("status") and not d.get("stage"):
         d["stage"] = d["status"]
-    # Remark / Note = notes column
     notes_val = d.get("notes") if d.get("notes") is not None else d.get("remark")
     if notes_val is not None:
         d["notes"] = notes_val
         d["remark"] = notes_val
-    # Inq Status: enq_status is old name, inq_status is new, DB has only inq_status
     inq_val = d.get("inq_status") or d.get("enq_status") or "Open"
     d["inq_status"] = inq_val
     d["enq_status"] = inq_val
-    # Source: always uppercase
     if d.get("source") and isinstance(d.get("source"), str):
         d["source"] = d["source"].upper()
     return d
@@ -139,56 +217,45 @@ def _clean_date(v):
     return s if s else None
 
 def _sync_patch(data: dict) -> dict:
-    # enq_status -> inq_status
     if "enq_status" in data:
         if data.get("inq_status") is None:
             data["inq_status"] = data.pop("enq_status")
         else:
             data.pop("enq_status")
-    # remark -> notes
     if "remark" in data:
         data["notes"] = data.pop("remark")
-    # stage <-> status
     if data.get("stage") in STAGES:
         data["status"] = data["stage"]
     elif data.get("status") in STAGES and "stage" not in data:
         data["stage"] = data["status"]
-    # name trio
     name_val = data.get("contact_name") or data.get("full_name") or data.get("name")
     if name_val is not None:
         data["name"] = name_val
         data["full_name"] = name_val
         data["contact_name"] = name_val
-    # phone duo
     phone_val = data.get("contact_details") if data.get("contact_details") is not None else data.get("phone")
     if phone_val is not None:
         phone_val = _normalize_phone(phone_val)
         data["phone"] = phone_val
         data["contact_details"] = phone_val
-    # follow_up_date <-> next_follow_up_date, keep both in sync
     follow_val = data.get("follow_up_date")
     next_val = data.get("next_follow_up_date")
     if next_val is not None and follow_val is None:
         data["follow_up_date"] = next_val
     if follow_val is not None and next_val is None:
         data["next_follow_up_date"] = follow_val
-    # source normalize
     if data.get("source"):
         data["source"] = _normalize_source(str(data["source"]), data.get("conversation_id"))
-    # estimated_value string -> float
     if "estimated_value" in data and data["estimated_value"] is not None and not isinstance(data["estimated_value"], (int, float)):
         try:
             data["estimated_value"] = float(str(data["estimated_value"]).strip() or 0)
         except:
             data["estimated_value"] = 0
-    # empty string dates -> None
     for f in DATE_FIELDS:
         if f in data:
             data[f] = _clean_date(data[f])
-    # client_id default fix
     if data.get("client_id") == "default":
         data["client_id"] = DEFAULT_CLIENT
-    # Drop anything not in allowlist, and unsafe column names
     out = {}
     for k, v in data.items():
         if k not in ALLOWED_COLUMNS:
@@ -198,18 +265,19 @@ def _sync_patch(data: dict) -> dict:
         out[k] = v
     return out
 
-def _apply_filters(q: str, params: dict, stage=None, search=None, overdue=False, enq_status=None, follow_up_status=None, month=None):
-    # Single helper for list, count, export. Prevents drift.
+def _apply_filters(q: str, params: dict, stage=None, search=None, overdue=False, enq_status=None, follow_up_status=None, month=None, phone=None):
     if stage:
         q += " AND (stage = :stage OR status = :stage)"
         params["stage"] = stage
     if search:
         q += " AND (COALESCE(contact_name,'') ILIKE :s OR COALESCE(name,'') ILIKE :s OR COALESCE(full_name,'') ILIKE :s OR COALESCE(phone,'') ILIKE :s OR COALESCE(contact_details,'') ILIKE :s OR COALESCE(email,'') ILIKE :s OR COALESCE(problem_snapshot,'') ILIKE :s OR COALESCE(enq_number,'') ILIKE :s)"
         params["s"] = f"%{search}%"
+    if phone:
+        q += " AND (phone = :phone OR contact_details = :phone)"
+        params["phone"] = _normalize_phone(phone)
     if overdue:
         q += " AND follow_up_date < CURRENT_DATE AND COALESCE(stage,'New') NOT IN ('Won','Lost')"
     if enq_status:
-        # DB column is inq_status only
         q += " AND inq_status = :enq"
         params["enq"] = enq_status
     if follow_up_status:
@@ -244,6 +312,8 @@ class LeadCreate(BaseModel):
     remark: Optional[str] = None
     preferred_slot: Optional[str] = None
     stage: Optional[str] = "New"
+    opt_in: Optional[bool] = None
+    opt_out: Optional[bool] = None
 
 class LeadUpdate(BaseModel):
     contact_name: Optional[str] = None
@@ -282,10 +352,131 @@ class StageMove(BaseModel):
     stage: str
     created_by: Optional[str] = None
 
+# ---------- Shared upsert - used by POST /leads, /inbound, /webhook ----------
+
+def _upsert_lead(db: Session, agency: str, payload: LeadCreate, via: str = "api"):
+    stage = payload.stage or "New"
+    if stage not in STAGES:
+        raise HTTPException(400, f"stage must be one of {STAGES}")
+    full_name = payload.full_name or payload.contact_name or payload.name or ""
+    contact_details = _normalize_phone(payload.contact_details or payload.phone or "")
+    if not contact_details:
+        raise HTTPException(400, "phone is required")
+    notes = payload.remark if payload.remark is not None else payload.notes
+    client_id = agency  # 2.2 - tenant is agency_id, body client_id ignored
+    source = _normalize_source(payload.source, payload.conversation_id)
+    inq_status = payload.inq_status or payload.enq_status or "Open"
+    inquiry_date = _clean_date(payload.inquiry_date) or date.today().isoformat()
+    follow_date = _clean_date(payload.follow_up_date)
+    next_date = _clean_date(payload.next_follow_up_date) or follow_date
+    if next_date and not follow_date:
+        follow_date = next_date
+
+    # 2.5 - Dedup check first
+    existing = db.execute(
+        text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
+        {"agency": agency, "phone": contact_details},
+    ).fetchone()
+    if existing:
+        # Update existing - upsert, do not duplicate
+        d = _row_to_dict(existing)
+        # Only update non-empty incoming fields
+        upd = {}
+        if full_name:
+            upd["full_name"] = full_name
+            upd["contact_name"] = full_name
+            upd["name"] = full_name
+        if payload.email:
+            upd["email"] = payload.email
+        if payload.problem_snapshot:
+            upd["problem_snapshot"] = payload.problem_snapshot
+        if payload.notes or payload.remark:
+            upd["notes"] = notes
+        if payload.source:
+            upd["source"] = source
+        if payload.assigned_to:
+            upd["assigned_to"] = payload.assigned_to
+        if payload.conversation_id:
+            upd["conversation_id"] = payload.conversation_id
+        if payload.agent_id:
+            upd["agent_id"] = payload.agent_id
+        if upd:
+            sets = ", ".join(f"{k} = :{k}" for k in upd.keys())
+            upd["id"] = d["id"]
+            upd["agency"] = agency
+            row = db.execute(text(f"UPDATE lyra.leads SET {sets}, updated_at = NOW() WHERE id = :id AND agency_id = :agency RETURNING *"), upd).fetchone()
+            db.commit()
+            out = _row_to_dict(row)
+            out["deduped"] = True
+            return out
+        out = d
+        out["deduped"] = True
+        return out
+
+    # Insert new - catch UNIQUE race (2.5)
+    try:
+        row = db.execute(
+            text("""
+            INSERT INTO lyra.leads
+              (agency_id, client_id, agent_id, conversation_id, contact_name, name, full_name,
+               phone, contact_details, email, source, stage, status, assigned_to,
+               follow_up_date, follow_up_status, inq_status, inquiry_date, problem_snapshot,
+               next_follow_up_date, estimated_value, notes, preferred_slot)
+            VALUES
+              (:agency, :client_id, :agent_id, :conversation_id, :contact_name, :name, :full_name,
+               :phone, :contact_details, :email, :source, :stage, :stage, :assigned_to,
+               :follow_up_date, :follow_up_status, :inq_status, :inquiry_date, :problem_snapshot,
+               :next_follow_up_date, :estimated_value, :notes, :preferred_slot)
+            RETURNING *
+            """),
+            {
+                "agency": agency, "client_id": client_id,
+                "agent_id": payload.agent_id, "conversation_id": payload.conversation_id,
+                "contact_name": full_name, "name": full_name, "full_name": full_name,
+                "phone": contact_details, "contact_details": contact_details,
+                "email": payload.email, "source": source,
+                "stage": stage, "assigned_to": payload.assigned_to,
+                "follow_up_date": follow_date,
+                "follow_up_status": payload.follow_up_status or "Pending",
+                "inq_status": inq_status,
+                "inquiry_date": inquiry_date,
+                "problem_snapshot": payload.problem_snapshot,
+                "next_follow_up_date": next_date,
+                "estimated_value": payload.estimated_value or 0,
+                "notes": notes, "preferred_slot": payload.preferred_slot,
+            },
+        ).fetchone()
+        new_id = row._mapping["id"]
+        row = db.execute(
+            text("UPDATE lyra.leads SET enq_number = :enq WHERE id = :id RETURNING *"),
+            {"enq": f"ENQ{new_id:05d}", "id": new_id},
+        ).fetchone()
+        db.execute(
+            text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'system', :t, 'api')"),
+            {"lead_id": new_id, "agency": agency, "t": f"Lead created via {via}"},
+        )
+        db.commit()
+        out = _row_to_dict(row)
+        out["deduped"] = False
+        return out
+    except IntegrityError:
+        db.rollback()
+        # Race: another request created same (agency_id, phone) - return existing
+        existing2 = db.execute(
+            text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
+            {"agency": agency, "phone": contact_details},
+        ).fetchone()
+        if existing2:
+            out = _row_to_dict(existing2)
+            out["deduped"] = True
+            return out
+        raise HTTPException(500, "lead create failed")
+
 @router.get("")
 def list_leads(
     stage: Optional[str] = None,
     search: Optional[str] = None,
+    phone: Optional[str] = None,
     overdue: bool = False,
     enq_status: Optional[str] = None,
     follow_up_status: Optional[str] = None,
@@ -294,175 +485,158 @@ def list_leads(
     offset: int = 0,
     response: Response = None,
     db: Session = Depends(get_db),
-    _user=Depends(get_current_user),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
 ):
+    # 2.2 + 2.3 + 2.4 - GET ?phone= , tenant from key else UI
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     q = "SELECT * FROM lyra.leads WHERE agency_id = :agency"
-    params: dict = {"agency": AGENCY, "limit": limit, "offset": offset}
-    q, params = _apply_filters(q, params, stage=stage, search=search, overdue=overdue, enq_status=enq_status, follow_up_status=follow_up_status, month=month)
+    params: dict = {"agency": agency, "limit": limit, "offset": offset}
+    q, params = _apply_filters(q, params, stage=stage, search=search, overdue=overdue, enq_status=enq_status, follow_up_status=follow_up_status, month=month, phone=phone)
     q += " ORDER BY updated_at DESC LIMIT :limit OFFSET :offset"
     rows = db.execute(text(q), params).fetchall()
-    # Total for server pagination, same filters, no LIMIT/OFFSET
     count_q = "SELECT COUNT(*) FROM lyra.leads WHERE agency_id = :agency"
-    count_params: dict = {"agency": AGENCY}
-    count_q, count_params = _apply_filters(count_q, count_params, stage=stage, search=search, overdue=overdue, enq_status=enq_status, follow_up_status=follow_up_status, month=month)
+    count_params: dict = {"agency": agency}
+    count_q, count_params = _apply_filters(count_q, count_params, stage=stage, search=search, overdue=overdue, enq_status=enq_status, follow_up_status=follow_up_status, month=month, phone=phone)
     total = db.execute(text(count_q), count_params).scalar() or 0
     if response is not None:
         response.headers["X-Total-Count"] = str(total)
     return [_row_to_dict(r) for r in rows]
 
 @router.post("", status_code=201)
-def create_lead(payload: LeadCreate, db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    stage = payload.stage or "New"
-    if stage not in STAGES:
-        raise HTTPException(400, f"stage must be one of {STAGES}")
-    full_name = payload.full_name or payload.contact_name or payload.name or ""
-    contact_details = _normalize_phone(payload.contact_details or payload.phone or "")
-    notes = payload.remark if payload.remark is not None else payload.notes
-    client_id = payload.client_id or DEFAULT_CLIENT
-    if client_id == "default":
-        client_id = DEFAULT_CLIENT
-    source = _normalize_source(payload.source, payload.conversation_id)
-    inq_status = payload.inq_status or payload.enq_status or "Open"
-    # Empty string dates -> None, default inquiry_date to today
-    inquiry_date = _clean_date(payload.inquiry_date) or date.today().isoformat()
-    follow_date = _clean_date(payload.follow_up_date)
-    next_date = _clean_date(payload.next_follow_up_date) or follow_date
-    if next_date and not follow_date:
-        follow_date = next_date
-    row = db.execute(
-        text("""
-        INSERT INTO lyra.leads
-          (agency_id, client_id, agent_id, conversation_id, contact_name, name, full_name,
-           phone, contact_details, email, source, stage, status, assigned_to,
-           follow_up_date, follow_up_status, inq_status, inquiry_date, problem_snapshot,
-           next_follow_up_date, estimated_value, notes, preferred_slot)
-        VALUES
-          (:agency, :client_id, :agent_id, :conversation_id, :contact_name, :name, :full_name,
-           :phone, :contact_details, :email, :source, :stage, :stage, :assigned_to,
-           :follow_up_date, :follow_up_status, :inq_status, :inquiry_date, :problem_snapshot,
-           :next_follow_up_date, :estimated_value, :notes, :preferred_slot)
-        RETURNING *
-        """),
-        {
-            "agency": AGENCY, "client_id": client_id,
-            "agent_id": payload.agent_id, "conversation_id": payload.conversation_id,
-            "contact_name": full_name, "name": full_name, "full_name": full_name,
-            "phone": contact_details, "contact_details": contact_details,
-            "email": payload.email, "source": source,
-            "stage": stage, "assigned_to": payload.assigned_to,
-            "follow_up_date": follow_date,
-            "follow_up_status": payload.follow_up_status or "Pending",
-            "inq_status": inq_status,
-            "inquiry_date": inquiry_date,
-            "problem_snapshot": payload.problem_snapshot,
-            "next_follow_up_date": next_date,
-            "estimated_value": payload.estimated_value or 0,
-            "notes": notes, "preferred_slot": payload.preferred_slot,
-        },
-    ).fetchone()
-    new_id = row._mapping["id"]
-    row = db.execute(
-        text("UPDATE lyra.leads SET enq_number = :enq WHERE id = :id RETURNING *"),
-        {"enq": f"ENQ{new_id:05d}", "id": new_id},
-    ).fetchone()
-    db.execute(
-        text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'system', 'Lead created', 'api')"),
-        {"lead_id": new_id, "agency": AGENCY},
-    )
-    db.commit()
-    return _row_to_dict(row)
+def create_lead(
+    payload: LeadCreate,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+    _user=Depends(get_optional_user),
+):
+    # 2.4 - POST /api/leads = upsert by (agency_id, phone)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    key = idempotency_key or x_idempotency_key or ""
+    if key:
+        cached = _get_idempotency(db, agency, key)
+        if cached:
+            return cached
+    out = _upsert_lead(db, agency, payload, via="api")
+    if key:
+        _save_idempotency(db, agency, key, out)
+    return out
 
 @router.post("/inbound", status_code=201)
 def create_lead_inbound(
     payload: LeadCreate,
     db: Session = Depends(get_db),
     tenant: str = Depends(get_tenant_from_api_key),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
 ):
-    # Tenant from API key only, never from body. Body client_id / agency_id ignored.
-    agency = tenant
-    client_id = tenant
-    stage = payload.stage or "New"
-    if stage not in STAGES:
-        raise HTTPException(400, f"stage must be one of {STAGES}")
-    full_name = payload.full_name or payload.contact_name or payload.name or ""
-    contact_details = _normalize_phone(payload.contact_details or payload.phone or "")
-    notes = payload.remark if payload.remark is not None else payload.notes
-    source = _normalize_source(payload.source, payload.conversation_id)
-    inq_status = payload.inq_status or payload.enq_status or "Open"
-    inquiry_date = _clean_date(payload.inquiry_date) or date.today().isoformat()
-    follow_date = _clean_date(payload.follow_up_date)
-    next_date = _clean_date(payload.next_follow_up_date) or follow_date
-    if next_date and not follow_date:
-        follow_date = next_date
-    # Dedup (agency_id, phone) - same rule as Part 2
-    existing = db.execute(
-        text("SELECT id FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
-        {"agency": agency, "phone": contact_details},
-    ).mappings().first()
-    if existing:
-        return {"id": existing["id"], "deduped": True, "agency_id": agency}
-    row = db.execute(
-        text("""
-        INSERT INTO lyra.leads
-          (agency_id, client_id, agent_id, conversation_id, contact_name, name, full_name,
-           phone, contact_details, email, source, stage, status, assigned_to,
-           follow_up_date, follow_up_status, inq_status, inquiry_date, problem_snapshot,
-           next_follow_up_date, estimated_value, notes, preferred_slot)
-        VALUES
-          (:agency, :client_id, :agent_id, :conversation_id, :contact_name, :name, :full_name,
-           :phone, :contact_details, :email, :source, :stage, :stage, :assigned_to,
-           :follow_up_date, :follow_up_status, :inq_status, :inquiry_date, :problem_snapshot,
-           :next_follow_up_date, :estimated_value, :notes, :preferred_slot)
-        RETURNING *
-        """),
-        {
-            "agency": agency, "client_id": client_id,
-            "agent_id": payload.agent_id, "conversation_id": payload.conversation_id,
-            "contact_name": full_name, "name": full_name, "full_name": full_name,
-            "phone": contact_details, "contact_details": contact_details,
-            "email": payload.email, "source": source,
-            "stage": stage, "assigned_to": payload.assigned_to,
-            "follow_up_date": follow_date,
-            "follow_up_status": payload.follow_up_status or "Pending",
-            "inq_status": inq_status,
-            "inquiry_date": inquiry_date,
-            "problem_snapshot": payload.problem_snapshot,
-            "next_follow_up_date": next_date,
-            "estimated_value": payload.estimated_value or 0,
-            "notes": notes, "preferred_slot": payload.preferred_slot,
-        },
-    ).fetchone()
-    new_id = row._mapping["id"]
-    row = db.execute(
-        text("UPDATE lyra.leads SET enq_number = :enq WHERE id = :id RETURNING *"),
-        {"enq": f"ENQ{new_id:05d}", "id": new_id},
-    ).fetchone()
-    db.execute(
-        text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'system', 'Lead created via inbound API', 'api')"),
-        {"lead_id": new_id, "agency": agency},
+    # Same API as POST /leads, kept for backward compat. Tenant from key only.
+    key = idempotency_key or x_idempotency_key or ""
+    if key:
+        cached = _get_idempotency(db, tenant, key)
+        if cached:
+            return cached
+    out = _upsert_lead(db, tenant, payload, via="inbound")
+    if key:
+        _save_idempotency(db, tenant, key, out)
+    return out
+
+@router.post("/webhook", status_code=201)
+async def webhook_leads(
+    request: Request,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    # 2.6 - Webhook signature check for Meta + Dify
+    body = await request.body()
+    meta_sig = request.headers.get("X-Hub-Signature-256") or request.headers.get("x-hub-signature-256")
+    dify_sig = request.headers.get("X-Dify-Signature") or request.headers.get("X-Lyra-Signature") or request.headers.get("x-dify-signature")
+    agency = None
+    # If signature present, verify it. If no signature, require API key.
+    if meta_sig:
+        if not _verify_signature(body, meta_sig, META_WEBHOOK_SECRET):
+            raise HTTPException(401, "Invalid Meta webhook signature")
+        # Meta payload does not carry tenant - need client from query or header
+        agency = request.query_params.get("agency_id") or request.headers.get("X-Client-Id") or request.headers.get("x-client-id")
+        if not agency:
+            # Fallback to API key if provided
+            if x_lyra_api_key or authorization:
+                agency = _resolve_agency(db, x_lyra_api_key, authorization, user={"api_key_auth": True})
+            else:
+                raise HTTPException(400, "agency_id required for Meta webhook")
+        # Validate agency exists in gateway_tokens (fail closed)
+        chk = db.execute(text("SELECT client_id FROM lyra.gateway_tokens WHERE client_id = :c AND revoked = false LIMIT 1"), {"c": agency}).fetchone()
+        if not chk:
+            raise HTTPException(401, "Unknown agency for webhook")
+    elif dify_sig:
+        if not _verify_signature(body, dify_sig, DIFY_WEBHOOK_SECRET):
+            raise HTTPException(401, "Invalid Dify webhook signature")
+        agency = request.query_params.get("agency_id") or request.headers.get("X-Client-Id")
+        if not agency and (x_lyra_api_key or authorization):
+            agency = _resolve_agency(db, x_lyra_api_key, authorization, user={"api_key_auth": True})
+        if not agency:
+            raise HTTPException(400, "agency_id required for Dify webhook")
+    else:
+        # No signature -> must use API key (fail closed)
+        if not (x_lyra_api_key or authorization):
+            raise HTTPException(401, "Missing webhook signature or API key")
+        agency = _resolve_agency(db, x_lyra_api_key, authorization, user={"api_key_auth": True})
+
+    key = idempotency_key or request.headers.get("X-Idempotency-Key") or ""
+    if key:
+        cached = _get_idempotency(db, agency, key)
+        if cached:
+            return cached
+    try:
+        data = json.loads(body.decode() or "{}")
+    except:
+        raise HTTPException(400, "Invalid JSON")
+    # Dify / 【entity-Meta¦canonical_name=Meta】 payloads vary - normalize to LeadCreate
+    # Dify: {phone, full_name, name, email, source, ...} or {inputs: {...}} or {data: {...}}
+    inner = data.get("inputs") or data.get("data") or data
+    if isinstance(inner, dict) and "entry" in inner:
+        inner = inner.get("entry", [{}])[0] if isinstance(inner.get("entry"), list) else inner.get("entry", {})
+    payload = LeadCreate(
+        phone=inner.get("phone") or inner.get("contact_details") or inner.get("from") or "",
+        full_name=inner.get("full_name") or inner.get("name") or inner.get("contact_name") or "",
+        email=inner.get("email"),
+        source=inner.get("source") or "WEB",
+        problem_snapshot=inner.get("problem_snapshot") or inner.get("message") or inner.get("text"),
+        conversation_id=inner.get("conversation_id"),
+        stage="New",
     )
-    db.commit()
-    return _row_to_dict(row)
+    out = _upsert_lead(db, agency, payload, via="webhook")
+    if key:
+        _save_idempotency(db, agency, key, out)
+    return out
 
 @router.get("/export/csv")
 def export_leads_csv(
     stage: Optional[str] = None,
     search: Optional[str] = None,
+    phone: Optional[str] = None,
     enq_status: Optional[str] = None,
     follow_up_status: Optional[str] = None,
     month: Optional[str] = None,
     db: Session = Depends(get_db),
-    _user=Depends(get_current_user),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
 ):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     q = "SELECT * FROM lyra.leads WHERE agency_id = :agency"
-    params: dict = {"agency": AGENCY}
-    q, params = _apply_filters(q, params, stage=stage, search=search, enq_status=enq_status, follow_up_status=follow_up_status, month=month)
+    params: dict = {"agency": agency}
+    q, params = _apply_filters(q, params, stage=stage, search=search, enq_status=enq_status, follow_up_status=follow_up_status, month=month, phone=phone)
     q += " ORDER BY updated_at DESC"
     rows = db.execute(text(q), params).fetchall()
-
     output = io.StringIO()
     writer = csv.writer(output)
-    # Same order as frontend fallback: Enq, Inquiry, Name, Contact, Email, Problem, Source, Stage, Follow Status, Follow Date, Inq, Next Follow, Value, Remark
     writer.writerow(["Enq Number", "Inquiry Date", "Full Name", "Contact Details", "Email", "Problem Snapshot", "Source", "Stage", "Follow-Up Status", "Follow-Up Date", "Inq Status", "Next Follow-Up Date", "Estimated Value", "Remark"])
     for r in rows:
         d = _row_to_dict(r)
@@ -484,21 +658,22 @@ def export_leads_csv(
 def import_leads_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    _user=Depends(get_current_user),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
 ):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     content = file.file.read().decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(content))
     if reader.fieldnames is None:
         raise HTTPException(400, "empty CSV")
     field_map = { (fn or "").strip().lower(): fn for fn in reader.fieldnames }
-
     def _get(row: dict, *names: str) -> str:
         for n in names:
             key = field_map.get(n.lower())
             if key and row.get(key):
                 return str(row.get(key)).strip()
         return ""
-
     def _parse_date(s: str):
         s = (s or "").strip()
         if not s:
@@ -509,7 +684,6 @@ def import_leads_csv(
             except:
                 continue
         return None
-
     imported = 0
     errors = []
     for idx, row in enumerate(reader, start=2):
@@ -530,6 +704,10 @@ def import_leads_csv(
             next_d = _parse_date(_get(row, "Next Follow-Up Date", "next_follow_up_date"))
             if next_d and not follow_d:
                 follow_d = next_d
+            # Import also upserts by (agency_id, phone) - 2.5
+            existing = db.execute(text("SELECT id FROM lyra.leads WHERE agency_id = :a AND phone = :p"), {"a": agency, "p": contact_details}).fetchone() if contact_details else None
+            if existing:
+                continue
             new_row = db.execute(
                 text("""
                 INSERT INTO lyra.leads
@@ -545,7 +723,7 @@ def import_leads_csv(
                 RETURNING id
                 """),
                 {
-                    "agency": AGENCY, "client_id": DEFAULT_CLIENT,
+                    "agency": agency, "client_id": agency,
                     "contact_name": full_name, "name": full_name, "full_name": full_name,
                     "phone": contact_details, "contact_details": contact_details,
                     "email": _get(row, "Email") or None,
@@ -565,17 +743,27 @@ def import_leads_csv(
                 text("UPDATE lyra.leads SET enq_number = :enq WHERE id = :id"),
                 {"enq": f"ENQ{new_id:05d}", "id": new_id},
             )
-            # Commit per row so one bad row does not poison the session for next rows
             db.commit()
             imported += 1
+        except IntegrityError:
+            db.rollback()
+            continue
         except Exception as e:
             db.rollback()
             errors.append(f"Row {idx}: {str(e)}")
     return {"imported": imported, "errors": errors}
 
 @router.get("/saved-views")
-def list_saved_views(db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    rows = db.execute(text("SELECT id, name, filters FROM lyra.saved_views WHERE client_id = :c ORDER BY id DESC"), {"c": DEFAULT_CLIENT}).mappings().all()
+def list_saved_views(
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    # Saved views are per client_id = agency for API, DEFAULT_CLIENT for UI legacy
+    client = agency if agency != AGENCY else DEFAULT_CLIENT
+    rows = db.execute(text("SELECT id, name, filters FROM lyra.saved_views WHERE client_id = :c ORDER BY id DESC"), {"c": client}).mappings().all()
     out = []
     for r in rows:
         f = r["filters"]
@@ -588,28 +776,50 @@ def list_saved_views(db: Session = Depends(get_db), _user=Depends(get_current_us
     return out
 
 @router.post("/saved-views")
-def create_saved_view(payload: dict, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+def create_saved_view(
+    payload: dict,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    client = agency if agency != AGENCY else DEFAULT_CLIENT
     name = (payload.get("name") or "View").strip() or "View"
     filters = payload.get("filters") or {}
-    # Upsert: delete same name first, so saving same name does not duplicate
-    db.execute(text("DELETE FROM lyra.saved_views WHERE client_id = :c AND name = :n"), {"c": DEFAULT_CLIENT, "n": name})
-    row = db.execute(text("INSERT INTO lyra.saved_views (agency_id, client_id, name, filters) VALUES (:a, :c, :n, :f) RETURNING id"), {"a": AGENCY, "c": DEFAULT_CLIENT, "n": name, "f": json.dumps(filters)}).fetchone()
+    db.execute(text("DELETE FROM lyra.saved_views WHERE client_id = :c AND name = :n"), {"c": client, "n": name})
+    row = db.execute(text("INSERT INTO lyra.saved_views (agency_id, client_id, name, filters) VALUES (:a, :c, :n, :f) RETURNING id"), {"a": agency, "c": client, "n": name, "f": json.dumps(filters)}).fetchone()
     db.commit()
     return {"id": row._mapping["id"], "name": name, "filters": filters}
 
 @router.delete("/saved-views/{name}")
-def delete_saved_view(name: str, db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    r = db.execute(text("DELETE FROM lyra.saved_views WHERE client_id = :c AND name = :n"), {"c": DEFAULT_CLIENT, "n": name})
+def delete_saved_view(
+    name: str,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    client = agency if agency != AGENCY else DEFAULT_CLIENT
+    r = db.execute(text("DELETE FROM lyra.saved_views WHERE client_id = :c AND name = :n"), {"c": client, "n": name})
     db.commit()
     if r.rowcount == 0:
         raise HTTPException(404, "view not found")
     return {"ok": True, "deleted": name}
 
 @router.get("/{lead_id}")
-def get_lead(lead_id: int, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+def get_lead(
+    lead_id: int,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     row = db.execute(
         text("SELECT * FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
-        {"id": lead_id, "agency": AGENCY},
+        {"id": lead_id, "agency": agency},
     ).fetchone()
     if not row:
         raise HTTPException(404, "lead not found")
@@ -622,7 +832,14 @@ def get_lead(lead_id: int, db: Session = Depends(get_db), _user=Depends(get_curr
     return out
 
 @router.post("/batch-patch")
-def batch_patch_leads(payload: dict, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+def batch_patch_leads(
+    payload: dict,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     items = payload.get("items") or []
     updated = 0
     for it in items:
@@ -636,7 +853,7 @@ def batch_patch_leads(payload: dict, db: Session = Depends(get_db), _user=Depend
         sets = ", ".join(f"{k} = :{k}" for k in patch.keys())
         params = dict(patch)
         params["id"] = lid
-        params["agency"] = AGENCY
+        params["agency"] = agency
         r = db.execute(text(f"UPDATE lyra.leads SET {sets}, updated_at = NOW() WHERE id = :id AND agency_id = :agency"), params)
         if r.rowcount:
             updated += 1
@@ -644,7 +861,15 @@ def batch_patch_leads(payload: dict, db: Session = Depends(get_db), _user=Depend
     return {"updated": updated}
 
 @router.patch("/{lead_id}")
-def update_lead(lead_id: int, payload: LeadUpdate, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+def update_lead(
+    lead_id: int,
+    payload: LeadUpdate,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     data = payload.model_dump(exclude_unset=True)
     if not data:
         raise HTTPException(400, "nothing to update")
@@ -653,42 +878,47 @@ def update_lead(lead_id: int, payload: LeadUpdate, db: Session = Depends(get_db)
     data = _sync_patch(data)
     if not data:
         raise HTTPException(400, "nothing to update")
-
     old = db.execute(
         text("SELECT stage, status FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
-        {"id": lead_id, "agency": AGENCY},
+        {"id": lead_id, "agency": agency},
     ).fetchone()
     if not old:
         raise HTTPException(404, "lead not found")
-
     sets = ", ".join(f"{k} = :{k}" for k in data.keys())
     params = dict(data)
     params["id"] = lead_id
-    params["agency"] = AGENCY
+    params["agency"] = agency
     row = db.execute(
         text(f"UPDATE lyra.leads SET {sets}, updated_at = NOW() WHERE id = :id AND agency_id = :agency RETURNING *"),
         params,
     ).fetchone()
-
     if "stage" in data and data["stage"] != (old._mapping.get("stage") or old._mapping.get("status")):
         db.execute(
             text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'stage_change', :t, 'api')"),
-            {"lead_id": lead_id, "agency": AGENCY, "t": f"Stage: {old._mapping.get('stage') or old._mapping.get('status')} -> {data['stage']}"},
+            {"lead_id": lead_id, "agency": agency, "t": f"Stage: {old._mapping.get('stage') or old._mapping.get('status')} -> {data['stage']}"},
         )
     db.commit()
     return _row_to_dict(row)
 
 @router.post("/{lead_id}/notes", status_code=201)
-def add_note(lead_id: int, payload: LeadNote, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+def add_note(
+    lead_id: int,
+    payload: LeadNote,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     exists = db.execute(
         text("SELECT id FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
-        {"id": lead_id, "agency": AGENCY},
+        {"id": lead_id, "agency": agency},
     ).fetchone()
     if not exists:
         raise HTTPException(404, "lead not found")
     row = db.execute(
         text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'note', :t, :by) RETURNING *"),
-        {"lead_id": lead_id, "agency": AGENCY, "t": payload.text, "by": payload.created_by or "api"},
+        {"lead_id": lead_id, "agency": agency, "t": payload.text, "by": payload.created_by or "api"},
     ).fetchone()
     db.execute(
         text("UPDATE lyra.leads SET updated_at = NOW() WHERE id = :id"),
@@ -698,22 +928,30 @@ def add_note(lead_id: int, payload: LeadNote, db: Session = Depends(get_db), _us
     return dict(row._mapping)
 
 @router.post("/{lead_id}/stage")
-def move_stage(lead_id: int, payload: StageMove, db: Session = Depends(get_db), _user=Depends(get_current_user)):
+def move_stage(
+    lead_id: int,
+    payload: StageMove,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
     if payload.stage not in STAGES:
         raise HTTPException(400, f"stage must be one of {STAGES}")
     old = db.execute(
         text("SELECT stage, status FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
-        {"id": lead_id, "agency": AGENCY},
+        {"id": lead_id, "agency": agency},
     ).fetchone()
     if not old:
         raise HTTPException(404, "lead not found")
     row = db.execute(
         text("UPDATE lyra.leads SET stage = :stage, status = :stage, updated_at = NOW() WHERE id = :id AND agency_id = :agency RETURNING *"),
-        {"stage": payload.stage, "id": lead_id, "agency": AGENCY},
+        {"stage": payload.stage, "id": lead_id, "agency": agency},
     ).fetchone()
     db.execute(
         text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'stage_change', :t, :by)"),
-        {"lead_id": lead_id, "agency": AGENCY,
+        {"lead_id": lead_id, "agency": agency,
          "t": f"Stage: {old._mapping.get('stage') or old._mapping.get('status')} -> {payload.stage}",
          "by": payload.created_by or "api"},
     )
@@ -721,12 +959,22 @@ def move_stage(lead_id: int, payload: StageMove, db: Session = Depends(get_db), 
     return _row_to_dict(row)
 
 @router.delete("/{lead_id}")
-def delete_lead(lead_id: int, db: Session = Depends(get_db), _user=Depends(get_current_user)):
-    # Delete activities first, so FK without cascade does not block delete
+def delete_lead(
+    lead_id: int,
+    db: Session = Depends(get_db),
+    x_lyra_api_key: str | None = Header(default=None, alias="X-Lyra-Api-Key"),
+    authorization: str | None = Header(default=None),
+    _user=Depends(get_optional_user),
+):
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    # Check exists in tenant first - 2.8 fail closed
+    exists = db.execute(text("SELECT id FROM lyra.leads WHERE id = :id AND agency_id = :agency"), {"id": lead_id, "agency": agency}).fetchone()
+    if not exists:
+        raise HTTPException(404, "lead not found")
     db.execute(text("DELETE FROM lyra.lead_activities WHERE lead_id = :id"), {"id": lead_id})
     r = db.execute(
         text("DELETE FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
-        {"id": lead_id, "agency": AGENCY},
+        {"id": lead_id, "agency": agency},
     )
     db.commit()
     if r.rowcount == 0:
