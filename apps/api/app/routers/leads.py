@@ -353,35 +353,51 @@ class StageMove(BaseModel):
 
 # ---------- Shared upsert - used by POST /leads, /inbound, /webhook ----------
 
+# ---------- Shared upsert - used by POST /leads, /inbound, /webhook ----------
+
 def _upsert_lead(db: Session, agency: str, payload: LeadCreate, via: str = "api"):
     stage = payload.stage or "New"
     if stage not in STAGES:
         raise HTTPException(400, f"stage must be one of {STAGES}")
     full_name = payload.full_name or payload.contact_name or payload.name or ""
     contact_details = _normalize_phone(payload.contact_details or payload.phone or "")
-    if not contact_details:
-        raise HTTPException(400, "phone is required")
+    # P1 universal: phone NOT required if conversation_id present.
+    # WhatsApp has phone, web may not.
+    if not contact_details and not payload.conversation_id:
+        raise HTTPException(400, "phone or conversation_id is required")
     notes = payload.remark if payload.remark is not None else payload.notes
     client_id = agency  # 2.2 - tenant is agency_id, body client_id ignored
     source = _normalize_source(payload.source, payload.conversation_id)
-    inq_status = payload.inq_status or payload.enq_status or "Open"
+    # Unregistered default: no name = Unregistered
+    is_unregistered = not full_name
+    if is_unregistered:
+        full_name = "Unregistered"
+        inq_status = "Unregistered"
+    else:
+        inq_status = payload.enq_status or payload.inq_status or "Open"
     inquiry_date = _clean_date(payload.inquiry_date) or date.today().isoformat()
     follow_date = _clean_date(payload.follow_up_date)
     next_date = _clean_date(payload.next_follow_up_date) or follow_date
     if next_date and not follow_date:
         follow_date = next_date
 
-    # 2.5 - Dedup check first
-    existing = db.execute(
-        text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
-        {"agency": agency, "phone": contact_details},
-    ).fetchone()
+    # Dedup: conversation_id first (covers phone-less web), then phone
+    existing = None
+    if payload.conversation_id:
+        existing = db.execute(
+            text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND conversation_id = :cid"),
+            {"agency": agency, "cid": payload.conversation_id},
+        ).fetchone()
+    if not existing and contact_details:
+        existing = db.execute(
+            text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
+            {"agency": agency, "phone": contact_details},
+        ).fetchone()
     if existing:
-        # Update existing - upsert, do not duplicate
         d = _row_to_dict(existing)
-        # Only update non-empty incoming fields
         upd = {}
-        if full_name:
+        # Only overwrite name if real name, never overwrite real name with Unregistered
+        if full_name and full_name != "Unregistered":
             upd["full_name"] = full_name
             upd["contact_name"] = full_name
             upd["name"] = full_name
@@ -399,6 +415,9 @@ def _upsert_lead(db: Session, agency: str, payload: LeadCreate, via: str = "api"
             upd["conversation_id"] = payload.conversation_id
         if payload.agent_id:
             upd["agent_id"] = payload.agent_id
+        # Was Unregistered, now real name given -> move to Open
+        if d.get("inq_status") == "Unregistered" and full_name != "Unregistered":
+            upd["inq_status"] = "Open"
         if upd:
             sets = ", ".join(f"{k} = :{k}" for k in upd.keys())
             upd["id"] = d["id"]
@@ -412,7 +431,7 @@ def _upsert_lead(db: Session, agency: str, payload: LeadCreate, via: str = "api"
         out["deduped"] = True
         return out
 
-    # Insert new - catch UNIQUE race (2.5)
+    # Insert new - phone = "" is allowed, unique index excludes '' so no clash
     try:
         row = db.execute(
             text("""
@@ -460,11 +479,17 @@ def _upsert_lead(db: Session, agency: str, payload: LeadCreate, via: str = "api"
         return out
     except IntegrityError:
         db.rollback()
-        # Race: another request created same (agency_id, phone) - return existing
-        existing2 = db.execute(
-            text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
-            {"agency": agency, "phone": contact_details},
-        ).fetchone()
+        existing2 = None
+        if payload.conversation_id:
+            existing2 = db.execute(
+                text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND conversation_id = :cid"),
+                {"agency": agency, "cid": payload.conversation_id},
+            ).fetchone()
+        if not existing2 and contact_details:
+            existing2 = db.execute(
+                text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
+                {"agency": agency, "phone": contact_details},
+            ).fetchone()
         if existing2:
             out = _row_to_dict(existing2)
             out["deduped"] = True

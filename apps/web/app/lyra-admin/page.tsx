@@ -61,14 +61,14 @@ export default function LyraAdmin() {
 
   const columns: Column<Row>[] = [
     { key: "sn", name: "S.N.", width: 56, sortable: false, draggable: false, resizable: false, renderCell: ({ rowIdx }) => page * pageSize + rowIdx + 1 },
-    { key: "client_id", name: "Client ID", flex: 1, minWidth: 130 },
-    { key: "agent_name", name: "Agent", flex: 1, minWidth: 110 },
-    { key: "dify_api_key", name: "Dify Key", flex: 1, minWidth: 140, renderCell: ({ row }) => shortKey(row.dify_api_key) },
-    { key: "dify_base_url", name: "Base URL", flex: 1.4, minWidth: 170 },
-    { key: "leads_routing", name: "Leads Routing", flex: 0.8, minWidth: 110 },
-    { key: "google_review_link", name: "Review Link", flex: 0.8, minWidth: 100, renderCell: ({ row }) => row.google_review_link ? "Saved" : "—" },
-    { key: "status", name: "Status", flex: 0.6, minWidth: 80, renderCell: ({ row }) => cap(row.status) },
-    { key: "actions", name: "Actions", flex: 0.8, minWidth: 110, renderCell: ({ row }) => (
+    { key: "client_id", name: "Client ID", width: 150 },
+    { key: "agent_name", name: "Agent", width: 130 },
+    { key: "dify_api_key", name: "Dify Key", width: 160, renderCell: ({ row }) => shortKey(row.dify_api_key) },
+    { key: "dify_base_url", name: "Base URL", width: 200 },
+    { key: "leads_routing", name: "Leads Routing", width: 130 },
+    { key: "google_review_link", name: "Review Link", width: 130, renderCell: ({ row }) => row.google_review_link ? "Saved" : "—" },
+    { key: "status", name: "Status", width: 100, renderCell: ({ row }) => cap(row.status) },
+    { key: "actions", name: "Actions", width: 130, renderCell: ({ row }) => (
       <span style={{ display: "inline-flex", gap: 6 }}>
         <button className="button" type="button" onClick={() => startEdit(row)}><Pencil size={13} /> Edit</button>
         <button className="button" type="button" onClick={() => del(row.client_id)}><Trash2 size={13} /></button>

@@ -45,7 +45,6 @@ from .whatsapp import deliver_reaction, send_channel_media, send_channel_message
 from .whatsapp_format import parse_reply_directives
 from .whatsapp_identity import resolve_peer_contact
 
-
 @dataclass
 class InboundMessage:
     external_message_id: str
@@ -63,7 +62,6 @@ class InboundMessage:
     # it (WhatsApp Cloud API click-to-chat). None for every other message.
     referral: dict | None = None
 
-
 @dataclass
 class InboundResult:
     accepted: bool
@@ -77,6 +75,41 @@ class InboundResult:
     # the text reply. Social channels queue their own inside _reply_with_ai.
     attachment_message_ids: list[str] = field(default_factory=list)
 
+def _ensure_lead_from_whatsapp(db, conversation, contact, inbound, display_content):
+    """P1 universal: every WhatsApp chat -> Lead table. Never blocks reply."""
+    try:
+        from ..routers.leads import LeadCreate, _upsert_lead
+        agency = conversation.agency_id or conversation.client_id or "quiet-blade"
+        phone = ""
+        if contact is not None:
+            phone = getattr(contact, "phone", "") or getattr(contact, "phone_number", "") or ""
+        if not phone:
+            try:
+                phone = phone_from_chat_id(inbound.external_chat_id) or ""
+            except Exception:
+                phone = ""
+        name = ""
+        if contact is not None and getattr(contact, "name", ""):
+            name = contact.name.strip()
+        if not name:
+            name = (conversation.contact_name or inbound.sender_name or "").strip()
+        # No name -> _upsert_lead sets Unregistered
+        payload = LeadCreate(
+            full_name=name or None,
+            phone=phone or "",
+            conversation_id=str(conversation.id),
+            source="WHATSAPP",
+            problem_snapshot=(display_content or "")[:500] or None,
+            stage="New",
+        )
+        _upsert_lead(db, agency, payload, via="whatsapp")
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        # Lead must never block WhatsApp reply
+        pass
 
 def _media_placeholder(kind: str) -> str:
     if kind == "image":
@@ -86,7 +119,6 @@ def _media_placeholder(kind: str) -> str:
     if kind == "video":
         return "[El cliente envió un video]"
     return "[El cliente envió un archivo]"
-
 
 async def resolve_inbound_content(
     db: Session,
@@ -135,7 +167,6 @@ async def resolve_inbound_content(
         return text, (f"{text}\n\n" if text else "") + (transcribed.text or _media_placeholder("audio"))
     except (HTTPException, ValueError):
         return text, text or _media_placeholder(inbound.media_kind)
-
 
 async def process_inbound(
     db: Session,
@@ -286,6 +317,8 @@ async def process_inbound(
             mime=inbound.media_mime or ("image/jpeg" if inbound.media_kind == "image" else "audio/ogg"),
             kind=inbound.media_kind,
         )
+    # P1: every WhatsApp chat -> Lead table, Unregistered if no name, Problem Snapshot = first message
+    _ensure_lead_from_whatsapp(db, conversation, contact, inbound, display_content)
     if defer_reply:
         db.flush()
         return InboundResult(accepted=True, conversation_id=conversation.id, mode=conversation.mode)
@@ -308,7 +341,6 @@ async def process_inbound(
     await _signal_read_and_typing(db, conversation, [inbound.external_message_id])
     return await _reply_with_ai(db, channel, conversation, llm_content, expected_last_message_id=visitor_message.id)
 
-
 # Injected into the system prompt for WhatsApp conversations on both channels
 # (kept in the customer's language, like the rest of the LLM-facing
 # scaffolding). The model decides IF and WHEN with conversational judgment; the
@@ -318,7 +350,7 @@ WHATSAPP_GESTURE_RULES = (
     "- Cuando el último mensaje del cliente no necesite una respuesta en texto y un gesto baste — en cualquier "
     "idioma: un agradecimiento, una despedida, una confirmación breve, un elogio, algo gracioso, un emoji —, "
     "puedes responder solo con una reacción: escribe únicamente la línea [react: EMOJI], eligiendo el emoji que "
-    "mejor exprese tu reacción a ese mensaje y su tono (👍 ❤️ 😂 🙌 🎉 o cualquier otro). También puedes poner esa "
+    "mejor exprese tu reacción a ese mensaje y su tono (👍 ❤ 😂 🙌 🎉 o cualquier otro). También puedes poner esa "
     "línea primero y añadir texto debajo.\n"
     "- La mayoría de las respuestas no necesitan ningún gesto. Nunca reacciones dos veces seguidas."
 )
@@ -328,7 +360,6 @@ WHATSAPP_QUOTE_RULE = (
     "particular, puedes comenzar con la línea [quote: N] para responder citándolo (como al deslizar un "
     "mensaje en WhatsApp). Cítalo solo cuando aclare a qué respondes:\n{listing}"
 )
-
 
 def _trailing_visitor_burst(history: list[Message]) -> list[Message]:
     """The consecutive visitor messages at the end of the history — the burst
@@ -340,14 +371,12 @@ def _trailing_visitor_burst(history: list[Message]) -> list[Message]:
         burst.append(item)
     return list(reversed(burst))
 
-
 def _gesture_rules(burst: list[Message]) -> str:
     rules = WHATSAPP_GESTURE_RULES
     if len(burst) > 1:
         listing = "\n".join(f"[{index}] {llm_text(item)[:160]}" for index, item in enumerate(burst, start=1))
         rules += "\n" + WHATSAPP_QUOTE_RULE.format(listing=listing)
     return rules
-
 
 async def _apply_gestures(
     db: Session, conversation: Conversation, completion_text: str, burst: list[Message]
@@ -371,13 +400,11 @@ async def _apply_gestures(
         quote_external = quoted.external_message_id
     return clean_text, quoted_id, quote_external
 
-
 async def _signal_read_and_typing(db: Session, conversation: Conversation, message_external_ids: list[str]) -> None:
     """Blue-tick the visitor's burst and show "typing..." while the AI reply is
     generated — the moment the quiet window closes is when a human would have
     read the messages. Works on both WhatsApp channels; best-effort."""
     await signal_channel_read(db, conversation, message_external_ids, typing=True)
-
 
 async def _reply_with_ai(db: Session, channel, conversation: Conversation, retrieval_query: str,
                          *, expected_last_message_id: uuid.UUID | None = None) -> InboundResult:
@@ -594,7 +621,6 @@ async def _reply_with_ai(db: Session, channel, conversation: Conversation, retri
         attachment_message_ids=attachment_message_ids,
     )
 
-
 async def send_reply_attachments(db: Session, conversation: Conversation, message_ids: list[str]) -> None:
     """Send tool-produced files as attachments on a WhatsApp channel, after the
     text reply has gone out. A no-op for channels without direct byte delivery
@@ -618,9 +644,7 @@ async def send_reply_attachments(db: Session, conversation: Conversation, messag
                 message.external_message_id = external_id
     db.commit()
 
-
 _pending_replies: dict[uuid.UUID, "asyncio.Task[None]"] = {}
-
 
 def reply_delay_seconds(agent: Agent) -> float:
     """How long to wait before answering, drawn between the agent's bounds.
@@ -635,7 +659,6 @@ def reply_delay_seconds(agent: Agent) -> float:
     if high < low:
         high = low
     return random.uniform(low, high)
-
 
 def schedule_debounced_reply(conversation_id: uuid.UUID, delay: float) -> None:
     """(Re)start the conversation's quiet-window timer.
@@ -656,7 +679,6 @@ def schedule_debounced_reply(conversation_id: uuid.UUID, delay: float) -> None:
             _pending_replies.pop(conversation_id, None)
 
     task.add_done_callback(_cleanup)
-
 
 async def _debounced_reply(conversation_id: uuid.UUID, delay: float) -> None:
     await asyncio.sleep(delay)
