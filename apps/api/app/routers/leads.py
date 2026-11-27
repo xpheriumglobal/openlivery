@@ -1,4 +1,4 @@
-from typing import Optional
+﻿from typing import Optional
 import csv
 import io
 import json
@@ -84,11 +84,10 @@ def _resolve_agency(
         token = authorization.replace("Bearer ", "", 1).strip()
     if token:
         return _tenant_from_key_str(db, token)
-    if user is not None:
-        return AGENCY
+    if user is not None: return DEFAULT_CLIENT
     if require_auth:
         raise HTTPException(status_code=401, detail="Missing auth - API key or login required")
-    return AGENCY
+    return DEFAULT_CLIENT
 
 # ---------- 2.6 Webhook signature ----------
 
@@ -490,7 +489,7 @@ def list_leads(
     _user=Depends(get_optional_user),
 ):
     # 2.2 + 2.3 + 2.4 - GET ?phone= , tenant from key else UI
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     q = "SELECT * FROM lyra.leads WHERE agency_id = :agency"
     params: dict = {"agency": agency, "limit": limit, "offset": offset}
     q, params = _apply_filters(q, params, stage=stage, search=search, overdue=overdue, enq_status=enq_status, follow_up_status=follow_up_status, month=month, phone=phone)
@@ -597,7 +596,7 @@ async def webhook_leads(
         data = json.loads(body.decode() or "{}")
     except:
         raise HTTPException(400, "Invalid JSON")
-    # Dify / 【entity-Meta¦canonical_name=Meta】 payloads vary - normalize to LeadCreate
+    # Dify / ã€entity-MetaÂ¦canonical_name=Metaã€‘ payloads vary - normalize to LeadCreate
     # Dify: {phone, full_name, name, email, source, ...} or {inputs: {...}} or {data: {...}}
     inner = data.get("inputs") or data.get("data") or data
     if isinstance(inner, dict) and "entry" in inner:
