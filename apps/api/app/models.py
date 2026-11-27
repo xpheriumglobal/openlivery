@@ -678,6 +678,7 @@ class Contact(Base):
     # A blocked contact talks to a wall: their messages are stored but nobody
     # answers, nothing rings, and their conversations leave the inboxes.
     blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    opt_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 
@@ -819,6 +820,7 @@ class Conversation(Base):
     follow_up_anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     follow_up_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     follow_up_step: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    unsure_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     follow_up_claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # A resolution waiting for ``follow_up_due_at``: the agent settled the case
     # or sent its closing message, and the case ends once that message had
@@ -1280,3 +1282,4 @@ class SocialHistoryImport(Base):
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
+    

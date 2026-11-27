@@ -1,4 +1,5 @@
 import base64
+import logging
 import uuid
 
 import httpx
@@ -8,12 +9,26 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 
 from ..config import get_settings
-from ..models import Conversation, Message, WhatsAppCloudChannel
+from ..models import Contact, Conversation, Message, WhatsAppCloudChannel
+from .guardrails import is_opted_out
 from ..security import decrypt_secret
 from .audio import audio_duration_seconds, to_whatsapp_voice
 from .whatsapp_cloud import mark_read, mark_read_with_typing, send_media, send_reaction, send_text, upload_media
 from .whatsapp_format import markdown_to_whatsapp
 
+logger = logging.getLogger(__name__)
+
+def _require_not_opted_out(db: Session, conversation: Conversation) -> None:
+    """6.1 STOP gate - shared by text / media / reaction. Playground/widget
+    channels skip this, they are internal testing, not WhatsApp."""
+    if conversation.channel not in ("whatsapp", "whatsapp_cloud"):
+        return
+    if not conversation.contact_id:
+        return
+    _ct = db.get(Contact, conversation.contact_id)
+    if _ct is not None and is_opted_out(_ct):
+        logger.warning("Blocked send to opted-out contact_id=%s conversation_id=%s", conversation.contact_id, conversation.id)
+        raise HTTPException(status_code=403, detail="Contact opted out (STOP). No messages can be sent.")
 
 async def bridge_command(method: str, path: str, payload: dict | None = None, timeout: float = 20) -> dict:
     settings = get_settings()
@@ -40,14 +55,22 @@ async def bridge_command(method: str, path: str, payload: dict | None = None, ti
         return {}
     return response.json()
 
-
 async def send_channel_message(
-    db: Session, conversation: Conversation, content: str, *, quoted_external_id: str | None = None
+    db: Session, conversation: Conversation, content: str, *, quoted_external_id: str | None = None,
+    bypass_opt_out: bool = False,
 ) -> str | None:
     """Deliver an operator message through the conversation's channel. Returns
     the external message id, or None for channels without outbound delivery.
 
-    ``quoted_external_id`` sends it as a quoted reply."""
+    ``quoted_external_id`` sends it as a quoted reply.
+    ``bypass_opt_out`` is ONLY for the single STOP confirmation
+    ("Entendido. Ya no te enviaremos...") - every other send is blocked.
+    Throttle is NOT here - it lives in _reply_with_ai for AI only, so
+    operator sends in the portal never get 429.
+    """
+    # 6.1 opt-out gate
+    if not bypass_opt_out:
+        _require_not_opted_out(db, conversation)
     if conversation.channel == "whatsapp":
         if not conversation.whatsapp_channel_id or not conversation.external_chat_id:
             raise HTTPException(status_code=409, detail="This conversation does not have a valid WhatsApp destination")
@@ -81,7 +104,6 @@ async def send_channel_message(
         )
     return None
 
-
 async def send_channel_media(
     db: Session,
     conversation: Conversation,
@@ -91,10 +113,15 @@ async def send_channel_media(
     mime: str,
     filename: str | None = None,
     caption: str = "",
+    bypass_opt_out: bool = False,
 ) -> str | None:
     """Deliver an operator media message (image/audio/video/file) through the
     conversation's channel. Returns the external message id, or None for
     channels without outbound delivery (playground, widget)."""
+    # 6.1 opt-out gate - media was bypassing STOP before. This also covers
+    # the audio-caption send_text() below, because we raise before it runs.
+    if not bypass_opt_out:
+        _require_not_opted_out(db, conversation)
     caption = markdown_to_whatsapp(caption)
     seconds = None
     if kind == "audio" and conversation.channel in ("whatsapp", "whatsapp_cloud"):
@@ -156,7 +183,6 @@ async def send_channel_media(
         return external_id
     return None
 
-
 def resolve_quote(
     db: Session, conversation: Conversation, quoted_message_id: uuid.UUID | None
 ) -> tuple[uuid.UUID | None, str | None]:
@@ -172,7 +198,6 @@ def resolve_quote(
     if not quoted:
         raise HTTPException(status_code=404, detail="The quoted message is not part of this conversation")
     return quoted.id, quoted.external_message_id
-
 
 async def signal_channel_read(
     db: Session, conversation: Conversation, message_external_ids: list[str], *, typing: bool
@@ -195,7 +220,7 @@ async def signal_channel_read(
         return
     if conversation.channel == "whatsapp_cloud" and conversation.whatsapp_cloud_channel_id:
         channel = db.get(WhatsAppCloudChannel, conversation.whatsapp_cloud_channel_id)
-        from .whatsapp_coexistence import require_reply
+        from .reply_window import require_reply
         if channel and channel.coexistence:
             require_reply(conversation)
         if not channel or not channel.encrypted_access_token or not channel.phone_number_id:
@@ -207,11 +232,12 @@ async def signal_channel_read(
         else:
             await mark_read(access_token, channel.phone_number_id, ids[-1])
 
-
 async def deliver_reaction(db: Session, conversation: Conversation, target, emoji: str) -> None:
     """Send an emoji reaction to ``target`` (a Message with an external id)
     through the conversation's channel; empty emoji removes it. Raises when the
     channel cannot deliver it."""
+    # 6.1: a reaction is a send too - blocked for opted-out contacts.
+    _require_not_opted_out(db, conversation)
     if not target.external_message_id or not conversation.external_chat_id:
         raise HTTPException(status_code=409, detail="This message cannot receive a reaction")
     if conversation.channel == "whatsapp":
@@ -230,7 +256,7 @@ async def deliver_reaction(db: Session, conversation: Conversation, target, emoj
         return
     if conversation.channel == "whatsapp_cloud":
         channel = db.get(WhatsAppCloudChannel, conversation.whatsapp_cloud_channel_id)
-        from .whatsapp_coexistence import require_reply
+        from .reply_window import require_reply
         if channel and channel.coexistence:
             require_reply(conversation)
         if not channel or not channel.encrypted_access_token or not channel.phone_number_id:

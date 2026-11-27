@@ -31,6 +31,7 @@ from .providers import DEFAULT_PROVIDER, resolve_agent_credentials, resolve_prov
 from .tools import run_completion
 from .usage import record_usage, schedule_generation_reconcile
 from .capture import apply_captures, build_capture_spec, capture_context, field_definitions
+from .guardrails import GUARDRAIL_PROMPT, check_throttle, clear_opt_out, contains_promise, is_confused, is_opted_out, is_start_message, is_stop_message, record_confusion, safe_rewrite_for_promise, set_opt_out
 from .escalation import (
     active_rules as escalation_active_rules,
     apply_escalation,
@@ -296,7 +297,18 @@ async def process_inbound(
         if quoted:
             visitor_message.quoted_message_id = quoted.id
     conversation.updated_at = now_utc()
+    # 6.1 STOP / START
+    _c = conversation.contact
+    if _c is not None and is_stop_message(display_content):
+        set_opt_out(db, _c)
+        db.commit()
+        return InboundResult(accepted=True, conversation_id=conversation.id, mode=conversation.mode, reply="Entendido. Ya no te enviaremos mensajes. Si quieres volver a recibirlos, escribe START.")
+    if _c is not None and is_start_message(display_content) and is_opted_out(_c):
+        clear_opt_out(db, _c)
+        db.commit()
     blocked = conversation.contact is not None and conversation.contact.blocked_at is not None
+    if _c is not None and is_opted_out(_c):
+        blocked = True
     if not blocked:
         note_inbound(db, conversation)
     if conversation_channel == "whatsapp_cloud" and channel.coexistence:
@@ -458,6 +470,7 @@ async def _reply_with_ai(db: Session, channel, conversation: Conversation, retri
     definitions = field_definitions(db, agent.client_id, agent.prompt_language)
     capture_block = capture_context(agent, conversation, definitions, agent.prompt_language)
     system_content = build_system_prompt(agent, knowledge.text, capture_block)
+    system_content += "\n\n" + GUARDRAIL_PROMPT
     # Who is on the other end, so forms, e-mails and tools get the phone and
     # e-mail the conversation already knows instead of "not specified".
     contact_block = contact_context(conversation, agent.prompt_language, definitions)
@@ -522,6 +535,23 @@ async def _reply_with_ai(db: Session, channel, conversation: Conversation, retri
         return InboundResult(accepted=True, conversation_id=conversation.id, mode=conversation.mode)
 
     reply_text = completion.text
+        # 6.1/6.2/6.3/6.4 guardrails before any outbound is stored
+    _cc = conversation.contact
+    if _cc is not None and is_opted_out(_cc):
+        db.commit()
+        return InboundResult(accepted=True, conversation_id=conversation.id, mode=conversation.mode)
+    _allowed, _reason = check_throttle(db, conversation)
+    if not _allowed:
+        db.commit()
+        return InboundResult(accepted=True, conversation_id=conversation.id, mode=conversation.mode)
+    _has_promise, _kind = contains_promise(reply_text)
+    if _has_promise:
+        reply_text = safe_rewrite_for_promise(_kind)
+        conversation.mode = "human"
+    elif is_confused(reply_text):
+        _n = record_confusion(db, conversation)
+        if _n >= 2:
+            conversation.mode = "human"
     if conversation.channel in ("whatsapp", "whatsapp_cloud"):
         # A Business app echo or an operator may take over during generation.
         # Re-read persisted state; cancelling an in-process timer is not enough

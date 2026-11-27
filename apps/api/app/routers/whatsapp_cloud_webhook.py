@@ -18,26 +18,24 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import Conversation, Message, WhatsAppCloudChannel, now_utc
+from ..models import Contact, Conversation, Message, WhatsAppCloudChannel, now_utc
 from ..ratelimit import whatsapp_cloud_webhook_rate_limit
 from ..security import decrypt_secret
+from ..services.guardrails import is_opted_out
 from ..services.whatsapp_cloud import fetch_media, send_text
 from ..services.whatsapp_format import markdown_to_whatsapp
 from ..services.whatsapp_inbound import InboundMessage, process_inbound, send_reply_attachments
 from ..services.whatsapp_identity import contact_names, peer_id, resolve_peer_contact, user_id
 
-
 public_router = APIRouter(prefix="/public/whatsapp-cloud", tags=["WhatsApp Cloud public"])
 
 logger = logging.getLogger("openlivery.whatsapp_cloud")
-
 
 def _channel(db: Session, channel_id: uuid.UUID) -> WhatsAppCloudChannel:
     channel = db.get(WhatsAppCloudChannel, channel_id)
     if not channel:
         raise HTTPException(status_code=404, detail="Unknown channel")
     return channel
-
 
 @public_router.get("/channels/{channel_id}/webhook")
 def verify_webhook(
@@ -56,19 +54,16 @@ def verify_webhook(
         raise HTTPException(status_code=403, detail="Verification failed")
     return PlainTextResponse(hub_challenge)
 
-
 # What identifies the ad a click-to-chat message came from. Meta attaches the
 # whole object only to the message that opened the chat; the rest of it
 # (image and video URLs, thumbnails) expires and is not worth keeping.
 REFERRAL_FIELDS = ("source_type", "source_id", "source_url", "headline", "body", "media_type", "ctwa_clid")
-
 
 def parse_referral(referral) -> dict | None:
     if not isinstance(referral, dict):
         return None
     kept = {key: str(referral[key])[:500] for key in REFERRAL_FIELDS if referral.get(key)}
     return kept or None
-
 
 def parse_message(message: dict, contacts: dict[str, str]) -> InboundMessage | None:
     """Map one Cloud API message to the shared inbound shape; None to skip."""
@@ -113,7 +108,6 @@ def parse_message(message: dict, contacts: dict[str, str]) -> InboundMessage | N
         return None
     return InboundMessage(**base, text=label, quoted_external_id=quoted_external_id)
 
-
 def apply_incoming_reaction(db: Session, channel: WhatsAppCloudChannel, message: dict) -> None:
     """The customer reacted to a message (or removed the reaction)."""
     reaction = message.get("reaction") or {}
@@ -138,7 +132,6 @@ def apply_incoming_reaction(db: Session, channel: WhatsAppCloudChannel, message:
         return
     target.incoming_reaction = (reaction.get("emoji") or "")[:16] or None
     db.commit()
-
 
 @public_router.post(
     "/channels/{channel_id}/webhook",
@@ -205,7 +198,6 @@ async def receive_webhook(channel_id: uuid.UUID, request: Request, db: Session =
                 await handle_message(db, channel, inbound, raw_message, access_token)
     return {"status": "ok"}
 
-
 def _sibling_for_number(db: Session, registered: WhatsAppCloudChannel, phone_number_id: str) -> WhatsAppCloudChannel | None:
     """The enabled channel of the same agency that holds ``phone_number_id``."""
     return db.scalar(
@@ -216,9 +208,7 @@ def _sibling_for_number(db: Session, registered: WhatsAppCloudChannel, phone_num
         )
     )
 
-
 _DELIVERY_ORDER = {"sent": 1, "delivered": 2, "read": 3, "failed": 4}
-
 
 def _apply_delivery_status(db: Session, channel: WhatsAppCloudChannel, status: dict, error: str | None) -> None:
     """Stamp the receipt on the message it concerns. Receipts can arrive out
@@ -239,7 +229,6 @@ def _apply_delivery_status(db: Session, channel: WhatsAppCloudChannel, status: d
     message.delivery_status = state
     message.delivery_error = error
     db.commit()
-
 
 def record_status(db: Session, channel: WhatsAppCloudChannel, status: dict) -> None:
     """Keep each outbound message's delivery state. A delivery failure is that
@@ -266,15 +255,13 @@ def record_status(db: Session, channel: WhatsAppCloudChannel, status: dict) -> N
     )
     _clear_legacy_delivery_error(db, channel)
 
-
 def _clear_legacy_delivery_error(db: Session, channel: WhatsAppCloudChannel) -> None:
     """Earlier releases copied a message's delivery failure onto the channel;
-    any such value still stored is dropped as soon as the number sees traffic."""
+    any such value still stored is dropped as soon as the next send succeeds."""
     if channel.last_error and channel.last_error.startswith("Meta could not deliver"):
         channel.last_error = None
         channel.updated_at = now_utc()
         db.commit()
-
 
 async def handle_message(
     db: Session,
@@ -307,7 +294,21 @@ async def handle_message(
     if not access_token or not channel.phone_number_id:
         return
     conversation = db.get(Conversation, result.conversation_id) if result.conversation_id else None
-    if result.reply:
+    # 6.1 opt-out gate: never send AI reply to opted-out contact, except the
+    # single STOP confirmation itself ("Entendido. Ya no te enviaremos...").
+    # This is the cloud-webhook choke point - it bypasses send_channel_message.
+    _is_stop_confirm = bool(result.reply and result.reply.startswith("Entendido. Ya no te enviaremos"))
+    _is_opted_out = False
+    if result.reply and conversation and conversation.contact_id and not _is_stop_confirm:
+        _ct = db.get(Contact, conversation.contact_id)
+        _is_opted_out = _ct is not None and is_opted_out(_ct)
+        if _is_opted_out:
+            logger.warning(
+                "Blocked cloud reply to opted-out contact_id=%s conversation_id=%s",
+                conversation.contact_id,
+                conversation.id,
+            )
+    if result.reply and not _is_opted_out:
         try:
             wamid = await send_text(
                 access_token,
@@ -329,7 +330,6 @@ async def handle_message(
     # Files a tool produced go out as attachments after the text.
     if conversation and result.attachment_message_ids:
         await send_reply_attachments(db, conversation, result.attachment_message_ids)
-
 
 # The names these had before they were public. Kept for one release.
 _parse_message = parse_message
