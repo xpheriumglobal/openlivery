@@ -21,6 +21,29 @@ STAGES = ["New", "Contacted", "Replied", "In Conversation", "Proposal", "Won", "
 AGENCY = "default"  # v1: single agency. Filter kept so multi-agency later is 1 line.
 DEFAULT_CLIENT = "quiet-blade"  # only quiet-blade + rose exist, "default" fails FK
 SOURCE_OPTIONS = ["WEB", "INSTA", "FB", "WHATSAPP", "MANUAL", "OTHER"]
+import hashlib
+import hmac
+from fastapi import Header
+def get_tenant_from_api_key(
+    x_lyra_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> str:
+    token = (x_lyra_api_key or "").strip()
+    if not token and authorization:
+        token = authorization.replace("Bearer ", "").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing API key")
+    h = hashlib.sha256(token.encode()).hexdigest()
+    row = db.execute(
+        text("SELECT client_id, token_hash FROM lyra.gateway_tokens WHERE token_hash = :h AND revoked = false AND (expires_at IS NULL OR expires_at > NOW())"),
+        {"h": h},
+    ).mappings().first()
+    if not row or not hmac.compare_digest(row["token_hash"], h):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    db.execute(text("UPDATE lyra.gateway_tokens SET last_used_at = NOW() WHERE token_hash = :h"), {"h": h})
+    db.commit()
+    return row["client_id"]
 
 # Only these columns can be written via PATCH / batch-patch. Anything else is dropped, not interpolated into SQL.
 ALLOWED_COLUMNS = {
@@ -90,6 +113,23 @@ def _normalize_source(source: Optional[str], conversation_id: Optional[str] = No
         _src = "OTHER"
     return _src
 
+def _normalize_phone(raw) -> str:
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    s = re.sub(r"[\s\-\(\)\.]", "", s)
+    if s.startswith("+91") and len(s) == 13:
+        return s
+    if s.startswith("91") and len(s) == 12 and s.isdigit():
+        return "+" + s
+    if s.startswith("0") and len(s) == 11 and s.isdigit():
+        return "+91" + s[1:]
+    if len(s) == 10 and s.isdigit():
+        return "+91" + s
+    if s.startswith("+"):
+        return s
+    return s
+
 def _clean_date(v):
     if v is None:
         return None
@@ -122,6 +162,7 @@ def _sync_patch(data: dict) -> dict:
     # phone duo
     phone_val = data.get("contact_details") if data.get("contact_details") is not None else data.get("phone")
     if phone_val is not None:
+        phone_val = _normalize_phone(phone_val)
         data["phone"] = phone_val
         data["contact_details"] = phone_val
     # follow_up_date <-> next_follow_up_date, keep both in sync
@@ -275,7 +316,7 @@ def create_lead(payload: LeadCreate, db: Session = Depends(get_db), _user=Depend
     if stage not in STAGES:
         raise HTTPException(400, f"stage must be one of {STAGES}")
     full_name = payload.full_name or payload.contact_name or payload.name or ""
-    contact_details = payload.contact_details or payload.phone or ""
+    contact_details = _normalize_phone(payload.contact_details or payload.phone or "")
     notes = payload.remark if payload.remark is not None else payload.notes
     client_id = payload.client_id or DEFAULT_CLIENT
     if client_id == "default":
@@ -327,6 +368,78 @@ def create_lead(payload: LeadCreate, db: Session = Depends(get_db), _user=Depend
     db.execute(
         text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'system', 'Lead created', 'api')"),
         {"lead_id": new_id, "agency": AGENCY},
+    )
+    db.commit()
+    return _row_to_dict(row)
+
+@router.post("/inbound", status_code=201)
+def create_lead_inbound(
+    payload: LeadCreate,
+    db: Session = Depends(get_db),
+    tenant: str = Depends(get_tenant_from_api_key),
+):
+    # Tenant from API key only, never from body. Body client_id / agency_id ignored.
+    agency = tenant
+    client_id = tenant
+    stage = payload.stage or "New"
+    if stage not in STAGES:
+        raise HTTPException(400, f"stage must be one of {STAGES}")
+    full_name = payload.full_name or payload.contact_name or payload.name or ""
+    contact_details = _normalize_phone(payload.contact_details or payload.phone or "")
+    notes = payload.remark if payload.remark is not None else payload.notes
+    source = _normalize_source(payload.source, payload.conversation_id)
+    inq_status = payload.inq_status or payload.enq_status or "Open"
+    inquiry_date = _clean_date(payload.inquiry_date) or date.today().isoformat()
+    follow_date = _clean_date(payload.follow_up_date)
+    next_date = _clean_date(payload.next_follow_up_date) or follow_date
+    if next_date and not follow_date:
+        follow_date = next_date
+    # Dedup (agency_id, phone) - same rule as Part 2
+    existing = db.execute(
+        text("SELECT id FROM lyra.leads WHERE agency_id = :agency AND phone = :phone"),
+        {"agency": agency, "phone": contact_details},
+    ).mappings().first()
+    if existing:
+        return {"id": existing["id"], "deduped": True, "agency_id": agency}
+    row = db.execute(
+        text("""
+        INSERT INTO lyra.leads
+          (agency_id, client_id, agent_id, conversation_id, contact_name, name, full_name,
+           phone, contact_details, email, source, stage, status, assigned_to,
+           follow_up_date, follow_up_status, inq_status, inquiry_date, problem_snapshot,
+           next_follow_up_date, estimated_value, notes, preferred_slot)
+        VALUES
+          (:agency, :client_id, :agent_id, :conversation_id, :contact_name, :name, :full_name,
+           :phone, :contact_details, :email, :source, :stage, :stage, :assigned_to,
+           :follow_up_date, :follow_up_status, :inq_status, :inquiry_date, :problem_snapshot,
+           :next_follow_up_date, :estimated_value, :notes, :preferred_slot)
+        RETURNING *
+        """),
+        {
+            "agency": agency, "client_id": client_id,
+            "agent_id": payload.agent_id, "conversation_id": payload.conversation_id,
+            "contact_name": full_name, "name": full_name, "full_name": full_name,
+            "phone": contact_details, "contact_details": contact_details,
+            "email": payload.email, "source": source,
+            "stage": stage, "assigned_to": payload.assigned_to,
+            "follow_up_date": follow_date,
+            "follow_up_status": payload.follow_up_status or "Pending",
+            "inq_status": inq_status,
+            "inquiry_date": inquiry_date,
+            "problem_snapshot": payload.problem_snapshot,
+            "next_follow_up_date": next_date,
+            "estimated_value": payload.estimated_value or 0,
+            "notes": notes, "preferred_slot": payload.preferred_slot,
+        },
+    ).fetchone()
+    new_id = row._mapping["id"]
+    row = db.execute(
+        text("UPDATE lyra.leads SET enq_number = :enq WHERE id = :id RETURNING *"),
+        {"enq": f"ENQ{new_id:05d}", "id": new_id},
+    ).fetchone()
+    db.execute(
+        text("INSERT INTO lyra.lead_activities (lead_id, agency_id, type, text, created_by) VALUES (:lead_id, :agency, 'system', 'Lead created via inbound API', 'api')"),
+        {"lead_id": new_id, "agency": agency},
     )
     db.commit()
     return _row_to_dict(row)
@@ -402,7 +515,7 @@ def import_leads_csv(
     for idx, row in enumerate(reader, start=2):
         try:
             full_name = _get(row, "Full Name", "full_name", "name", "contact_name")
-            contact_details = _get(row, "Contact Details", "contact_details", "phone", "contact no", "contact")
+            contact_details = _normalize_phone(_get(row, "Contact Details", "contact_details", "phone", "contact no", "contact"))
             if not full_name and not contact_details:
                 continue
             stage = _get(row, "Stage") or "New"
