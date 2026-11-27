@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSelectedLayoutSegments } from "next/navigation";
 import { ReactNode, useEffect, useLayoutEffect, useState } from "react";
-import { BarChart3, Bot, Building2, CreditCard, Inbox, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Settings, Sparkles, Wallet, X } from "lucide-react";
+import { BarChart3, Bot, Building2, CreditCard, Inbox, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Settings, Sparkles, Users, Wallet, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { useLanguage, type I18nKey } from "@/lib/i18n";
 import { UserMenu } from "@/components/user-menu";
@@ -15,6 +15,7 @@ const navigation: { href: string; labelKey: I18nKey; icon: typeof LayoutDashboar
   { href: "/clients", labelKey: "nav.clients", icon: Building2 },
   { href: "/agents", labelKey: "nav.agents", icon: Bot },
   { href: "/inbox", labelKey: "nav.inbox", icon: Inbox },
+  { href: "/leads", labelKey: "nav.leads", icon: Users },
   { href: "/reports", labelKey: "nav.reports", icon: BarChart3 },
   { href: "/lyra-admin", labelKey: "nav.lyraAdmin", icon: Sparkles },
 ];

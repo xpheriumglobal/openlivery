@@ -19,6 +19,7 @@ from .routers import (
     dashboard,
     domains,
     industries,
+    leads,
     mobile,
     phone,
     portal,
@@ -123,6 +124,7 @@ app.include_router(agent_tools.router, prefix="/api")
 app.include_router(providers.router, prefix="/api")
 app.include_router(catalog.router, prefix="/api")
 app.include_router(conversations.router, prefix="/api")
+app.include_router(leads.router, prefix="/api")
 app.include_router(dashboard.router, prefix="/api")
 app.include_router(reports.router, prefix="/api")
 app.include_router(mobile.router, prefix="/api")

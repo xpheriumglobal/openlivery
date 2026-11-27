@@ -83,6 +83,7 @@ const en = {
     clients: "Clients",
     agents: "Agents",
     inbox: "Inbox",
+    leads: "Leads",
     reports: "Reports",
     lyraAdmin: "Lyra Admin",
     settings: "Settings",

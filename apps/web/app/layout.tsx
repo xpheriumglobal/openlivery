@@ -6,6 +6,7 @@ import { ToastProvider } from "@/components/toast";
 import { LanguageProvider } from "@/lib/i18n";
 import { ThemeProvider } from "@/lib/theme";
 import { THEME_INIT_SCRIPT } from "@/lib/theme-script";
+import "react-data-grid/lib/styles.css";
 
 // Two families, as the stylesheet has always asked for: Inter carries the
 // interface text, where it stays legible down to the smallest label, and Manrope
