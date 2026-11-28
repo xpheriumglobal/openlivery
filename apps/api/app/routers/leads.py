@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..deps import get_current_user
+from ..services.automations import send_welcome, on_stage_change, send_review_request
 
 router = APIRouter(prefix="/leads", tags=["Leads"])
 
@@ -477,6 +478,10 @@ def _upsert_lead(db: Session, agency: str, payload: LeadCreate, via: str = "api"
         db.commit()
         out = _row_to_dict(row)
         out["deduped"] = False
+        try:
+            send_welcome(db, out)
+        except Exception:
+            pass
         return out
     except IntegrityError:
         db.rollback()
@@ -923,6 +928,17 @@ def update_lead(
             {"lead_id": lead_id, "agency": agency, "t": f"Stage: {old._mapping.get('stage') or old._mapping.get('status')} -> {data['stage']}"},
         )
     db.commit()
+    if "stage" in data:
+        try:
+            old_stage = old._mapping.get("stage") or old._mapping.get("status")
+            on_stage_change(db, lead_id, agency, old_stage, data["stage"])
+            if data["stage"] == "Won":
+                send_review_request(db, _row_to_dict(row))
+        except Exception:
+            pass
+        fresh = db.execute(text("SELECT * FROM lyra.leads WHERE id = :id AND agency_id = :agency"), {"id": lead_id, "agency": agency}).fetchone()
+        if fresh is not None:
+            row = fresh
     return _row_to_dict(row)
 
 @router.post("/{lead_id}/notes", status_code=201)
@@ -981,6 +997,13 @@ def move_stage(
          "by": payload.created_by or "api"},
     )
     db.commit()
+    try:
+        old_stage = old._mapping.get("stage") or old._mapping.get("status")
+        on_stage_change(db, lead_id, agency, old_stage, payload.stage)
+        if payload.stage == "Won":
+            send_review_request(db, _row_to_dict(row))
+    except Exception:
+        pass
     return _row_to_dict(row)
 
 @router.delete("/{lead_id}")
