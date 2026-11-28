@@ -1812,7 +1812,13 @@ async def portal_start_conversation(
     if not contact.phone:
         raise HTTPException(status_code=409, detail="This contact has no phone number")
     cloud, qr = _cloud_channel(db, client, payload.channel_id), _qr_channel(db, client, payload.channel_id)
-    channel_name = payload.channel or ("whatsapp_cloud" if cloud and cloud.is_enabled else "whatsapp" if qr and qr.is_enabled else None)
+    # 8.4.5: Default write-first channel follows client.agent_reply_channel, default 'cloud'.
+    if payload.channel:
+        channel_name = payload.channel
+    elif getattr(client, "agent_reply_channel", "cloud") == "whatsmeow":
+        channel_name = "whatsapp" if qr and qr.is_enabled else "whatsapp_cloud" if cloud and cloud.is_enabled else None
+    else:
+        channel_name = "whatsapp_cloud" if cloud and cloud.is_enabled else "whatsapp" if qr and qr.is_enabled else None
     if channel_name == "whatsapp_cloud" and cloud and cloud.is_enabled:
         if not payload.template:
             raise HTTPException(status_code=422, detail="Starting a conversation on the WhatsApp API takes an approved template")

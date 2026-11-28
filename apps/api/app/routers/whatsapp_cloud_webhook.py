@@ -14,7 +14,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -217,6 +217,21 @@ def _apply_delivery_status(db: Session, channel: WhatsAppCloudChannel, status: d
     wamid = status.get("id")
     if state not in _DELIVERY_ORDER or not wamid:
         return
+    # Broadcast recipients use the same wamid, same ordering rule.
+    try:
+        current = db.execute(
+            text("SELECT status FROM lyra.broadcast_recipients WHERE whatsapp_message_id=:wamid"),
+            {"wamid": wamid},
+        ).scalar()
+        if current is not None and _DELIVERY_ORDER[state] >= _DELIVERY_ORDER.get(current or "", 0):
+            ts_col = {"sent": "sent_at", "delivered": "delivered_at", "read": "read_at", "failed": "failed_at"}[state]
+            db.execute(
+                text(f"UPDATE lyra.broadcast_recipients SET status=:state, {ts_col}=now(), error=:err, updated_at=now() WHERE whatsapp_message_id=:wamid"),
+                {"state": state, "err": error, "wamid": wamid},
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
     message = db.scalar(
         select(Message)
         .join(Conversation, Conversation.id == Message.conversation_id)

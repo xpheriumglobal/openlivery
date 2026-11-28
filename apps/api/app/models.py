@@ -78,6 +78,8 @@ class Client(Base):
     portal_domain: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
     portal_domain_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     portal_domain_token: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    # 8.4.5: Agent reply channel, 'cloud' (default, safer) or 'whatsmeow'. Campaigns always use Cloud.
+    agent_reply_channel: Mapped[str] = mapped_column(String(20), default="cloud", server_default="cloud")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 

@@ -715,6 +715,7 @@ def import_leads_csv(
                 continue
         return None
     imported = 0
+    updated = 0
     errors = []
     for idx, row in enumerate(reader, start=2):
         try:
@@ -734,9 +735,36 @@ def import_leads_csv(
             next_d = _parse_date(_get(row, "Next Follow-Up Date", "next_follow_up_date"))
             if next_d and not follow_d:
                 follow_d = next_d
-            # Import also upserts by (agency_id, phone) - 2.5
+            # 8.1.3 Dedup: same normalized phone + agency_id = update, not new row
             existing = db.execute(text("SELECT id FROM lyra.leads WHERE agency_id = :a AND phone = :p"), {"a": agency, "p": contact_details}).fetchone() if contact_details else None
             if existing:
+                db.execute(
+                    text("""
+                    UPDATE lyra.leads SET
+                      contact_name = CASE WHEN :full_name != '' THEN :full_name ELSE contact_name END,
+                      name = CASE WHEN :full_name != '' THEN :full_name ELSE name END,
+                      full_name = CASE WHEN :full_name != '' THEN :full_name ELSE full_name END,
+                      email = COALESCE(NULLIF(:email, ''), email),
+                      problem_snapshot = COALESCE(NULLIF(:problem_snapshot, ''), problem_snapshot),
+                      notes = COALESCE(NULLIF(:notes, ''), notes),
+                      follow_up_date = COALESCE(:follow_up_date, follow_up_date),
+                      next_follow_up_date = COALESCE(:next_follow_up_date, next_follow_up_date),
+                      estimated_value = CASE WHEN :estimated_value != 0 THEN :estimated_value ELSE estimated_value END
+                    WHERE id = :id
+                    """),
+                    {
+                        "id": existing._mapping["id"],
+                        "full_name": full_name,
+                        "email": _get(row, "Email") or "",
+                        "problem_snapshot": _get(row, "Problem Snapshot", "problem_snapshot") or "",
+                        "notes": _get(row, "Remark", "remark", "notes", "note", "Remark / Note", "remark / note") or "",
+                        "follow_up_date": follow_d,
+                        "next_follow_up_date": next_d or follow_d,
+                        "estimated_value": est,
+                    },
+                )
+                db.commit()
+                updated += 1
                 continue
             new_row = db.execute(
                 text("""
@@ -781,7 +809,7 @@ def import_leads_csv(
         except Exception as e:
             db.rollback()
             errors.append(f"Row {idx}: {str(e)}")
-    return {"imported": imported, "errors": errors}
+    return {"imported": imported, "updated": updated, "errors": errors}
 
 @router.get("/saved-views")
 def list_saved_views(

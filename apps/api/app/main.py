@@ -14,6 +14,7 @@ from .routers import (
     agents,
     auth,
     automations,
+    broadcasts,
     catalog,
     clients,
     conversations,
@@ -126,6 +127,7 @@ app.include_router(providers.router, prefix="/api")
 app.include_router(catalog.router, prefix="/api")
 app.include_router(conversations.router, prefix="/api")
 app.include_router(leads.router, prefix="/api")
+app.include_router(broadcasts.router, prefix="/api")
 app.include_router(automations.router, prefix="/api")
 app.include_router(dashboard.router, prefix="/api")
 app.include_router(reports.router, prefix="/api")
