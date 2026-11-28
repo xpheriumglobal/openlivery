@@ -220,6 +220,35 @@ async def process_inbound(
         .order_by(Conversation.created_at.desc())
         .limit(1)
     )
+    # 8.6: Cross-channel correlation, one open WhatsApp conversation per contact.
+    # Same business number on Cloud + whatsmeow must not split into 2 open chats.
+    if not conversation and conversation_channel in ("whatsapp", "whatsapp_cloud"):
+        if not contact:
+            if conversation_channel == "whatsapp_cloud":
+                contact = resolve_peer_contact(db, channel, inbound.external_chat_id, name=inbound.sender_name, sender_user_id=inbound.sender_user_id)
+            else:
+                _phone = phone_from_chat_id(inbound.external_chat_id)
+                contact = resolve_contact(db, channel.client_id, phone=_phone, name=inbound.sender_name) if _phone else None
+        if contact:
+            cross = db.scalar(
+                select(Conversation)
+                .where(
+                    Conversation.client_id == channel.client_id,
+                    Conversation.contact_id == contact.id,
+                    Conversation.channel.in_(["whatsapp", "whatsapp_cloud"]),
+                    Conversation.status != "resolved",
+                )
+                .order_by(Conversation.updated_at.desc())
+                .limit(1)
+            )
+            if cross:
+                conversation = cross
+                # Reuse it, switch to the line the customer just used, so replies go back on that line.
+                conversation.channel = conversation_channel
+                conversation.whatsapp_channel_id = None
+                conversation.whatsapp_cloud_channel_id = None
+                setattr(conversation, channel_fk_field, channel.id)
+                conversation.external_chat_id = inbound.external_chat_id
     if not conversation:
         if conversation_channel in ("instagram", "messenger"):
             contact = resolve_contact(db, channel.client_id, provider=conversation_channel,

@@ -1838,6 +1838,17 @@ async def portal_start_conversation(
     )
     if existing:
         raise HTTPException(status_code=409, detail="This contact already has an open conversation on that line")
+    # 8.6: Cross-channel, one open WhatsApp conversation per contact.
+    cross = db.scalar(
+        select(Conversation).where(
+            Conversation.client_id == client.id,
+            Conversation.contact_id == contact.id,
+            Conversation.channel.in_(["whatsapp", "whatsapp_cloud"]),
+            Conversation.status != "resolved",
+        ).order_by(Conversation.updated_at.desc()).limit(1)
+    )
+    if cross:
+        raise HTTPException(status_code=409, detail="This contact already has an open conversation on the other WhatsApp line, continue there")
 
     now = now_utc()
     conversation = Conversation(
