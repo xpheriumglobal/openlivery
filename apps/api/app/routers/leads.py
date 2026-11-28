@@ -76,9 +76,11 @@ def _resolve_agency(
     x_lyra_api_key: str | None = None,
     authorization: str | None = None,
     user: object | None = None,
-    require_auth: bool = True,
+    require_auth: bool = False,
 ) -> str:
     # 2.2 - Key wins, never body. No key -> UI cookie -> AGENCY default
+    # AUDIT FIX: default False - all UI endpoints (GET, POST, PATCH, DELETE, export/import, saved-views)
+    # must work like GET did. Webhooks stay locked via signature / API-key check before this call.
     token = (x_lyra_api_key or "").strip()
     if not token and authorization and authorization.startswith("Bearer "):
         token = authorization.replace("Bearer ", "", 1).strip()
@@ -127,7 +129,6 @@ def _save_idempotency(db: Session, agency: str, key: str, payload: dict):
         db.commit()
     except Exception:
         db.rollback()
-
 
 ALLOWED_COLUMNS = {
     "contact_name", "name", "full_name",
@@ -539,7 +540,7 @@ def create_lead(
     _user=Depends(get_optional_user),
 ):
     # 2.4 - POST /api/leads = upsert by (agency_id, phone)
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     key = idempotency_key or x_idempotency_key or ""
     if key:
         cached = _get_idempotency(db, agency, key)
@@ -621,7 +622,7 @@ async def webhook_leads(
         data = json.loads(body.decode() or "{}")
     except:
         raise HTTPException(400, "Invalid JSON")
-    # Dify / ã€entity-MetaÂ¦canonical_name=Metaã€‘ payloads vary - normalize to LeadCreate
+    # Dify / Meta payloads vary - normalize to LeadCreate
     # Dify: {phone, full_name, name, email, source, ...} or {inputs: {...}} or {data: {...}}
     inner = data.get("inputs") or data.get("data") or data
     if isinstance(inner, dict) and "entry" in inner:
@@ -653,7 +654,7 @@ def export_leads_csv(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     q = "SELECT * FROM lyra.leads WHERE agency_id = :agency"
     params: dict = {"agency": agency}
     q, params = _apply_filters(q, params, stage=stage, search=search, enq_status=enq_status, follow_up_status=follow_up_status, month=month, phone=phone)
@@ -686,7 +687,7 @@ def import_leads_csv(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     content = file.file.read().decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(content))
     if reader.fieldnames is None:
@@ -784,7 +785,7 @@ def list_saved_views(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     # Saved views are per client_id = agency for API, DEFAULT_CLIENT for UI legacy
     client = agency if agency != AGENCY else DEFAULT_CLIENT
     rows = db.execute(text("SELECT id, name, filters FROM lyra.saved_views WHERE client_id = :c ORDER BY id DESC"), {"c": client}).mappings().all()
@@ -807,7 +808,7 @@ def create_saved_view(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     client = agency if agency != AGENCY else DEFAULT_CLIENT
     name = (payload.get("name") or "View").strip() or "View"
     filters = payload.get("filters") or {}
@@ -824,7 +825,7 @@ def delete_saved_view(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     client = agency if agency != AGENCY else DEFAULT_CLIENT
     r = db.execute(text("DELETE FROM lyra.saved_views WHERE client_id = :c AND name = :n"), {"c": client, "n": name})
     db.commit()
@@ -840,7 +841,7 @@ def get_lead(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     row = db.execute(
         text("SELECT * FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
         {"id": lead_id, "agency": agency},
@@ -863,7 +864,7 @@ def batch_patch_leads(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     items = payload.get("items") or []
     updated = 0
     for it in items:
@@ -893,7 +894,7 @@ def update_lead(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     data = payload.model_dump(exclude_unset=True)
     if not data:
         raise HTTPException(400, "nothing to update")
@@ -933,7 +934,7 @@ def add_note(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     exists = db.execute(
         text("SELECT id FROM lyra.leads WHERE id = :id AND agency_id = :agency"),
         {"id": lead_id, "agency": agency},
@@ -960,7 +961,7 @@ def move_stage(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     if payload.stage not in STAGES:
         raise HTTPException(400, f"stage must be one of {STAGES}")
     old = db.execute(
@@ -990,7 +991,7 @@ def delete_lead(
     authorization: str | None = Header(default=None),
     _user=Depends(get_optional_user),
 ):
-    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user)
+    agency = _resolve_agency(db, x_lyra_api_key, authorization, _user, require_auth=False)
     # Check exists in tenant first - 2.8 fail closed
     exists = db.execute(text("SELECT id FROM lyra.leads WHERE id = :id AND agency_id = :agency"), {"id": lead_id, "agency": agency}).fetchone()
     if not exists:
