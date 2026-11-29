@@ -35,6 +35,23 @@ def _already_sent(db, lead_id: int, message_type: str) -> bool:
     ).fetchone()
     return row is not None
 
+def _is_flow_paused(db, agency: str, flow_key: str) -> bool:
+    """Flow States gate: Paused flows never send. Fail-open (False) if table/client missing."""
+    try:
+        row = db.execute(
+            text("SELECT id FROM clients WHERE lyra_client_id = :a OR portal_slug = :a LIMIT 1"),
+            {"a": agency},
+        ).mappings().first()
+        if not row:
+            return False
+        s = db.execute(
+            text("SELECT status FROM lyra.flow_states WHERE client_id = :c AND flow_key = :f"),
+            {"c": str(row["id"]), "f": flow_key},
+        ).scalar()
+        return s == "paused"
+    except Exception:
+        return False
+
 def _record_send(db, lead_id: int, agency: str, whatsapp_number: str, message_type: str):
     db.execute(
         text("INSERT INTO lyra.message_sends (agency_id, whatsapp_number, lead_id, send_date, message_type) VALUES (:agency, :num, :lid, CURRENT_DATE, :mt)"),
@@ -105,6 +122,8 @@ def send_welcome(db, lead: dict, send_fn=None) -> dict:
         return {"skipped": True, "reason": "no lead_id"}
     if lead.get("opt_out"):
         return {"skipped": True, "reason": "opted_out"}
+    if _is_flow_paused(db, agency, "welcome"):
+        return {"skipped": True, "reason": "flow_paused"}
     if _already_sent(db, lead_id, "welcome"):
         return {"skipped": True, "reason": "already_sent"}
     name = lead.get("full_name") or lead.get("name") or lead.get("contact_name") or "there"
@@ -118,6 +137,8 @@ def on_stage_change(db, lead_id: int, agency: str, old_stage: str, new_stage: st
     """7.3 - Stage change creates follow-up task with due date."""
     if old_stage == new_stage:
         return {"skipped": True, "reason": "same_stage"}
+    if _is_flow_paused(db, agency, "stage_change"):
+        return {"skipped": True, "reason": "flow_paused"}
     # Due date map - P1 simple
     days_map = {"Contacted": 1, "Replied": 1, "In Conversation": 2, "Proposal": 2, "Won": 7, "Lost": 0, "New": 2}
     days = days_map.get(new_stage, 2)
@@ -139,6 +160,8 @@ def on_stage_change(db, lead_id: int, agency: str, old_stage: str, new_stage: st
 
 def run_no_reply_followups(db, agency: str, send_fn=None) -> dict:
     """7.2 - No-reply after 24h, only if no reply, only if not opted out, only once."""
+    if _is_flow_paused(db, agency, "no_reply"):
+        return {"checked": 0, "sent": 0, "skipped": 0, "paused": True}
     cutoff = _now() - timedelta(hours=24)
     rows = db.execute(
         text("""
@@ -195,6 +218,8 @@ def send_review_request(db, lead: dict, send_fn=None) -> dict:
         return {"skipped": True, "reason": "no lead_id"}
     if lead.get("opt_out"):
         return {"skipped": True, "reason": "opted_out"}
+    if _is_flow_paused(db, agency, "review"):
+        return {"skipped": True, "reason": "flow_paused"}
     if _already_sent(db, lead_id, "review"):
         return {"skipped": True, "reason": "already_sent"}
     link = GOOGLE_REVIEW_LINK or "https://g.page/r/your-business-review-link"
