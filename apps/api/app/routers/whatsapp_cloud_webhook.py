@@ -211,11 +211,29 @@ def _sibling_for_number(db: Session, registered: WhatsAppCloudChannel, phone_num
 _DELIVERY_ORDER = {"sent": 1, "delivered": 2, "read": 3, "failed": 4}
 
 def _apply_delivery_status(db: Session, channel: WhatsAppCloudChannel, status: dict, error: str | None) -> None:
-    """Stamp the receipt on the message it concerns. Receipts can arrive out
-    of order, so a later stage is never downgraded by an earlier one."""
+    """Stamp the receipt on the message it concerns. Idempotent + audited:
+    - Meta retries the same status -> second call is a no-op (UNIQUE wamid+status)
+    - Out-of-order (sent after delivered) is ignored
+    - Every real transition is written to lyra.broadcast_recipient_audit"""
     state = status.get("status")
     wamid = status.get("id")
     if state not in _DELIVERY_ORDER or not wamid:
+        return
+    # Idempotency: same wamid + same state already processed -> skip entirely
+    try:
+        already = db.execute(
+            text("SELECT 1 FROM lyra.webhook_events WHERE whatsapp_message_id=:wamid AND status=:state"),
+            {"wamid": wamid, "state": state},
+        ).scalar()
+        if already:
+            return
+        db.execute(
+            text("INSERT INTO lyra.webhook_events (whatsapp_message_id, status) VALUES (:wamid, :state) ON CONFLICT DO NOTHING"),
+            {"wamid": wamid, "state": state},
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
         return
     # Broadcast recipients use the same wamid, same ordering rule.
     try:
@@ -223,8 +241,16 @@ def _apply_delivery_status(db: Session, channel: WhatsAppCloudChannel, status: d
             text("SELECT status FROM lyra.broadcast_recipients WHERE whatsapp_message_id=:wamid"),
             {"wamid": wamid},
         ).scalar()
-        if current is not None and _DELIVERY_ORDER[state] >= _DELIVERY_ORDER.get(current or "", 0):
+        if current is not None:
+            if current == state:
+                return  # duplicate, already recorded in webhook_events
+            if _DELIVERY_ORDER[state] < _DELIVERY_ORDER.get(current or "", 0):
+                return  # out-of-order, never downgrade
             ts_col = {"sent": "sent_at", "delivered": "delivered_at", "read": "read_at", "failed": "failed_at"}[state]
+            db.execute(
+                text("INSERT INTO lyra.broadcast_recipient_audit (whatsapp_message_id, old_status, new_status, error) VALUES (:wamid, :old, :new, :err)"),
+                {"wamid": wamid, "old": current, "new": state, "err": error},
+            )
             db.execute(
                 text(f"UPDATE lyra.broadcast_recipients SET status=:state, {ts_col}=now(), error=:err, updated_at=now() WHERE whatsapp_message_id=:wamid"),
                 {"state": state, "err": error, "wamid": wamid},
@@ -239,6 +265,8 @@ def _apply_delivery_status(db: Session, channel: WhatsAppCloudChannel, status: d
     )
     if not message:
         return
+    if message.delivery_status == state:
+        return  # idempotent for 1:1 messages too
     if _DELIVERY_ORDER[state] < _DELIVERY_ORDER.get(message.delivery_status or "", 0):
         return
     message.delivery_status = state

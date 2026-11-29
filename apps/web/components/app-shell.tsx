@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSelectedLayoutSegments } from "next/navigation";
 import { ReactNode, useEffect, useLayoutEffect, useState } from "react";
-import { BarChart3, Bot, Building2, CreditCard, Inbox, LayoutDashboard, Menu, PanelLeftClose, PanelLeftOpen, Settings, Sparkles, Users, Wallet, X } from "lucide-react";
+import { BarChart3, Bot, Building2, ChevronDown, ChevronRight, CreditCard, FileText, Inbox, LayoutDashboard, Megaphone, Menu, PanelLeftClose, PanelLeftOpen, Send, Settings, ShieldOff, Sparkles, Users, Wallet, Workflow, X, Zap } from "lucide-react";
 import { api } from "@/lib/api";
 import { useLanguage, type I18nKey } from "@/lib/i18n";
 import { UserMenu } from "@/components/user-menu";
@@ -16,6 +16,19 @@ const navigation: { href: string; labelKey: I18nKey; icon: typeof LayoutDashboar
   { href: "/agents", labelKey: "nav.agents", icon: Bot },
   { href: "/inbox", labelKey: "nav.inbox", icon: Inbox },
   { href: "/leads", labelKey: "nav.leads", icon: Users },
+];
+// Campaigns group, Phase 1. Flat navigation stays as-is, Campaigns is the only group.
+// Children are thin pages only, they call existing APIs, no new engine.
+const campaignsNavigation: { href: string; labelKey: I18nKey; icon: typeof LayoutDashboard }[] = [
+  { href: "/campaigns/broadcasts", labelKey: "nav.broadcasts", icon: Send },
+  { href: "/campaigns/templates", labelKey: "nav.templates", icon: FileText },
+  { href: "/campaigns/automations", labelKey: "nav.automations", icon: Zap },
+  { href: "/campaigns/flows", labelKey: "nav.flows", icon: Workflow },
+  { href: "/campaigns/delivery-reports", labelKey: "nav.deliveryReports", icon: BarChart3 },
+  { href: "/campaigns/dnd", labelKey: "nav.dnd", icon: ShieldOff },
+];
+const campaignsEntry = { labelKey: "nav.campaigns" as I18nKey, icon: Megaphone };
+const afterCampaignsNavigation: { href: string; labelKey: I18nKey; icon: typeof LayoutDashboard }[] = [
   { href: "/reports", labelKey: "nav.reports", icon: BarChart3 },
   { href: "/lyra-admin", labelKey: "nav.lyraAdmin", icon: Sparkles },
 ];
@@ -24,6 +37,7 @@ const settingsEntry = { href: "/settings", labelKey: "nav.settings" as I18nKey, 
 
 // The sidebar can fold to its icons; the choice is kept per browser.
 const COLLAPSED_KEY = "openlivery.sidebar.collapsed";
+const CAMPAIGNS_OPEN_KEY = "openlivery.sidebar.campaigns.open";
 
 // Extra path prefixes served without a session (comma-separated, baked at
 // build). Lets a deployment add public pages without patching the shell.
@@ -59,13 +73,33 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(pathname !== "/login");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [campaignsOpen, setCampaignsOpen] = useState(false);
   useLayoutEffect(() => {
     try { setCollapsed(localStorage.getItem(COLLAPSED_KEY) === "1"); } catch {}
+    try { setCampaignsOpen(localStorage.getItem(CAMPAIGNS_OPEN_KEY) === "1"); } catch {}
   }, []);
+  // Campaigns expands on its own. Entering any /campaigns/* page opens it,
+  // it never forces the other flat links to open or close.
+  useEffect(() => {
+    if (pathname.startsWith("/campaigns")) setCampaignsOpen(true);
+  }, [pathname]);
   function toggleCollapsed() {
     const next = !collapsed;
     setCollapsed(next);
     try { localStorage.setItem(COLLAPSED_KEY, next ? "1" : "0"); } catch {}
+  }
+  function toggleCampaigns() {
+    // In icon-only mode, first expand the sidebar, then show the children.
+    if (collapsed) {
+      setCollapsed(false);
+      try { localStorage.setItem(COLLAPSED_KEY, "0"); } catch {}
+      setCampaignsOpen(true);
+      try { localStorage.setItem(CAMPAIGNS_OPEN_KEY, "1"); } catch {}
+      return;
+    }
+    const next = !campaignsOpen;
+    setCampaignsOpen(next);
+    try { localStorage.setItem(CAMPAIGNS_OPEN_KEY, next ? "1" : "0"); } catch {}
   }
   const isLogin = pathname === "/login";
   // The rendered route, not the address: a portal served on a client's own
@@ -111,6 +145,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const workspaceLabel = <div className="sidebar-workspace">{user.agency.logo_url ? <img src={user.agency.logo_url} alt="" /> : <Building2 size={14} />}<span>{user.agency.name}</span></div>;
   const WorkspaceLabel = appShellExtensions.WorkspaceLabel;
+  const campaignsActive = pathname.startsWith("/campaigns");
 
   return (
     <div className={`app-layout${collapsed ? " sidebar-collapsed" : ""}`}>
@@ -126,6 +161,24 @@ export function AppShell({ children }: { children: ReactNode }) {
         <nav>
           <span className="nav-label">{t("nav.section")}</span>
           {navigation.map((item) => {
+            const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+            return <Link key={item.href} href={item.href} className={active ? "active" : ""} title={t(item.labelKey)} onClick={() => setMobileOpen(false)}><item.icon size={18} /><span>{t(item.labelKey)}</span></Link>;
+          })}
+          {/* Campaigns group, independent expand / collapse, active-child highlighting. */}
+          <div className={`nav-group${campaignsActive ? " nav-group-active" : ""}`}>
+            <button type="button" className={`nav-group-header${campaignsActive ? " active" : ""}`} onClick={toggleCampaigns} aria-expanded={campaignsOpen} title={t(campaignsEntry.labelKey)}>
+              <campaignsEntry.icon size={18} /><span>{t(campaignsEntry.labelKey)}</span><span className="nav-badge">New</span>{campaignsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            </button>
+            {campaignsOpen && !collapsed && (
+              <div className="nav-sub">
+                {campaignsNavigation.map((item) => {
+                  const active = pathname.startsWith(item.href);
+                  return <Link key={item.href} href={item.href} className={active ? "active" : ""} title={t(item.labelKey)} onClick={() => setMobileOpen(false)}><item.icon size={16} /><span>{t(item.labelKey)}</span></Link>;
+                })}
+              </div>
+            )}
+          </div>
+          {afterCampaignsNavigation.map((item) => {
             const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
             return <Link key={item.href} href={item.href} className={active ? "active" : ""} title={t(item.labelKey)} onClick={() => setMobileOpen(false)}><item.icon size={18} /><span>{t(item.labelKey)}</span></Link>;
           })}

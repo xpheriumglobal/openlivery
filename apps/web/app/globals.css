@@ -182,6 +182,18 @@ h1, h2, h3, .brand { font-family: var(--font-display); letter-spacing: -.015em; 
 .sidebar nav a:hover { color: white; background: rgba(255,255,255,.05); }
 .sidebar nav a.active { color: white; background: linear-gradient(90deg, rgba(var(--accent-rgb), .3), rgba(var(--accent-rgb), .13)); box-shadow: inset 3px 0 var(--accent-line); }
 .sidebar nav a.active svg { color: var(--accent-text); }
+/* Campaigns group, Phase 1. Same look as nav links in the light theme, children indented under toggle. */
+.nav-group { display: flex; flex-direction: column; gap: 3px; }
+.nav-group-header { height: 40px; padding: 0 10px; display: flex; align-items: center; gap: 11px; color: var(--muted); border-radius: 7px; font-weight: 500; background: transparent; border: 0; cursor: pointer; width: 100%; text-align: left; font: inherit; }
+.nav-group-header:hover { color: var(--ink); background: var(--canvas); }
+.nav-group-header.active { color: var(--ink); background: var(--surface-3); box-shadow: none; font-weight: 600; }
+.nav-group-header.active svg { color: var(--accent-text); }
+.nav-group-header svg:last-child { margin-left: auto; flex: 0 0 auto; }
+.nav-badge { margin-left: 2px; padding: 1px 6px; border-radius: 999px; font-size: 11px; background: var(--accent-soft); color: var(--accent-text); }
+.nav-sub { display: flex; flex-direction: column; gap: 3px; margin-left: 18px; padding-left: 12px; border-left: 1px solid var(--border, #e2e8f0); }
+.nav-sub a { height: 40px; font-size: 14px; }
+.sidebar-collapsed .nav-group-header { padding: 0; justify-content: center; }
+.sidebar-collapsed .nav-group-header span, .sidebar-collapsed .nav-sub { display: none; }
 .sidebar-foot { padding: 17px 4px 0; border-top: 1px solid rgba(255,255,255,.08); display: flex; gap: 9px; align-items: center; }
 .sidebar-bottom { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
 .sidebar-community-row { padding: 6px 0 10px; display: flex; align-items: center; justify-content: center; gap: 28px; }
