@@ -91,6 +91,7 @@ const en = {
     flows: "Flows",
     deliveryReports: "Delivery Reports",
     dnd: "DND (Opted Out)",
+    reviews: "Reputation",
     reports: "Reports",
     lyraAdmin: "Lyra Admin",
     settings: "Settings",

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter, useSelectedLayoutSegments } from "next/navigation";
 import { ReactNode, useEffect, useLayoutEffect, useState } from "react";
-import { BarChart3, Bot, Building2, ChevronDown, ChevronRight, CreditCard, FileText, Inbox, LayoutDashboard, Megaphone, Menu, PanelLeftClose, PanelLeftOpen, Send, Settings, ShieldOff, Sparkles, Users, Wallet, Workflow, X, Zap } from "lucide-react";
+import { BarChart3, Bot, Building2, ChevronDown, ChevronRight, CreditCard, FileText, Inbox, LayoutDashboard, Megaphone, Menu, PanelLeftClose, PanelLeftOpen, Send, Settings, ShieldOff, Sparkles, Star, Users, Wallet, Workflow, X, Zap } from "lucide-react";
 import { api } from "@/lib/api";
 import { useLanguage, type I18nKey } from "@/lib/i18n";
 import { UserMenu } from "@/components/user-menu";
@@ -26,6 +26,7 @@ const campaignsNavigation: { href: string; labelKey: I18nKey; icon: typeof Layou
   { href: "/campaigns/flows", labelKey: "nav.flows", icon: Workflow },
   { href: "/campaigns/delivery-reports", labelKey: "nav.deliveryReports", icon: BarChart3 },
   { href: "/campaigns/dnd", labelKey: "nav.dnd", icon: ShieldOff },
+  { href: "/campaigns/reviews", labelKey: "nav.reviews", icon: Star },
 ];
 const campaignsEntry = { labelKey: "nav.campaigns" as I18nKey, icon: Megaphone };
 const afterCampaignsNavigation: { href: string; labelKey: I18nKey; icon: typeof LayoutDashboard }[] = [

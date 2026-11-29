@@ -222,10 +222,107 @@ def send_review_request(db, lead: dict, send_fn=None) -> dict:
         return {"skipped": True, "reason": "flow_paused"}
     if _already_sent(db, lead_id, "review"):
         return {"skipped": True, "reason": "already_sent"}
-    link = GOOGLE_REVIEW_LINK or "https://g.page/r/your-business-review-link"
+    # 12.2 - Per-client link from Lyra Admin (lyra.client_brains.google_review_link). No fake link.
+    link = ""
+    try:
+        row = db.execute(text("SELECT google_review_link FROM lyra.client_brains WHERE client_id = :cid LIMIT 1"), {"cid": agency}).fetchone()
+        if row and row[0]:
+            link = row[0].strip()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    if not link:
+        link = GOOGLE_REVIEW_LINK.strip() if GOOGLE_REVIEW_LINK else ""
+    if not link:
+        return {"skipped": True, "reason": "no_review_link"}
     name = lead.get("full_name") or lead.get("name") or "there"
     if name == "Unregistered":
         name = "there"
     msg = REVIEW_TEMPLATE.format(name=name, link=link)
     ok = _try_send_with_retry(db, agency, lead, msg, "review", send_fn)
     return {"sent": ok, "message": msg}
+
+REVIEW_DEFAULTS = {
+  "initial_delay_days": 1,
+  "reminder_delay_days": 3,
+  "max_requests": 2,
+  "stop_after_response": True,
+  "quiet_hours_start": 21,
+  "quiet_hours_end": 9,
+}
+
+REVIEW_REMIND_TEMPLATE = "Hi {name}, quick reminder — could you share 1-min feedback on your experience? {link}"
+
+def _get_review_settings(db, agency: str) -> dict:
+    out = dict(REVIEW_DEFAULTS)
+    try:
+        row = db.execute(text("SELECT review_settings FROM lyra.client_brains WHERE client_id = :cid LIMIT 1"), {"cid": agency}).fetchone()
+        if row and row[0]:
+            out.update(row[0] if isinstance(row[0], dict) else {})
+    except Exception:
+        try: db.rollback()
+        except Exception: pass
+    return out
+
+def _in_quiet_hours(s: dict) -> bool:
+    h = _now().hour
+    start, end = s["quiet_hours_start"], s["quiet_hours_end"]
+    if start > end:  # 21 -> 9 crosses midnight
+        return h >= start or h < end
+    return start <= h < end
+
+def _count_review_sent(db, lead_id) -> int:
+    r = db.execute(text("SELECT COUNT(*) FROM lyra.lead_activities WHERE lead_id = :lid AND type IN ('review','review_remind')"), {"lid": lead_id}).fetchone()
+    return int(r[0]) if r else 0
+
+def _has_response(db, lead_id) -> bool:
+    r = db.execute(text("SELECT 1 FROM lyra.lead_activities WHERE lead_id = :lid AND (type = 'reply' OR text ILIKE '%replied%' OR text ILIKE '%feedback%') LIMIT 1"), {"lid": lead_id}).fetchone()
+    return r is not None
+
+def run_review_requests(db, agency: str, send_fn=None) -> dict:
+    """12.3 - Initial after 1d, Reminder after +3d, Max 2, Stop after response, Quiet 9PM-9AM."""
+    s = _get_review_settings(db, agency)
+    if _in_quiet_hours(s):
+        return {"checked": 0, "sent": 0, "skipped": 0, "reason": "quiet_hours"}
+    if _is_flow_paused(db, agency, "review"):
+        return {"checked": 0, "sent": 0, "skipped": 0, "reason": "flow_paused"}
+    # Won leads, not opted out
+    rows = db.execute(text("SELECT * FROM lyra.leads WHERE agency_id = :agency AND stage = 'Won' AND COALESCE(opt_out, false) = false ORDER BY updated_at ASC LIMIT 50"), {"agency": agency}).mappings().all()
+    sent = skipped = 0
+    for r in rows:
+        lead = dict(r); lead_id = lead.get("id")
+        if s["stop_after_response"] and _has_response(db, lead_id):
+            skipped += 1; continue
+        cnt = _count_review_sent(db, lead_id)
+        if cnt >= s["max_requests"]:
+            skipped += 1; continue
+        # Timing: Won time = updated_at
+        won_at = lead.get("updated_at")
+        if won_at is None:
+            skipped += 1; continue
+        if won_at.tzinfo is None:
+            from datetime import timezone; won_at = won_at.replace(tzinfo=timezone.utc)
+        days_since_won = (_now() - won_at).total_seconds() / 86400
+        if cnt == 0 and days_since_won < s["initial_delay_days"]:
+            skipped += 1; continue  # not yet 1 day
+        if cnt == 1 and days_since_won < (s["initial_delay_days"] + s["reminder_delay_days"]):
+            skipped += 1; continue  # not yet 1+3 = 4 days
+        # Send
+        if cnt == 0:
+            out = send_review_request(db, lead, send_fn)
+        else:
+            # Reminder - same link logic, different template + type
+            link_row = db.execute(text("SELECT google_review_link FROM lyra.client_brains WHERE client_id = :cid LIMIT 1"), {"cid": agency}).fetchone()
+            link = (link_row[0] if link_row and link_row[0] else "") or GOOGLE_REVIEW_LINK or ""
+            if not link:
+                skipped += 1; continue
+            name = lead.get("full_name") or lead.get("name") or "there"
+            if name == "Unregistered": name = "there"
+            msg = REVIEW_REMIND_TEMPLATE.format(name=name, link=link)
+            ok = _try_send_with_retry(db, agency, lead, msg, "review_remind", send_fn)
+            out = {"sent": ok}
+        if out.get("sent"): sent += 1
+        else: skipped += 1
+    return {"checked": len(rows), "sent": sent, "skipped": skipped}

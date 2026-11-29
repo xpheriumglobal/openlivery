@@ -30,6 +30,7 @@ from .routers import (
     portal,
     providers,
     reports,
+    reviews,
     whatsapp,
     whatsapp_cloud,
     template_webhooks,
@@ -137,6 +138,7 @@ app.include_router(flows.router, prefix="/api")
 app.include_router(custom_workflows.router, prefix="/api")
 app.include_router(dashboard.router, prefix="/api")
 app.include_router(reports.router, prefix="/api")
+app.include_router(reviews.router, prefix="/api")
 app.include_router(mobile.router, prefix="/api")
 app.include_router(portal.router, prefix="/api")
 app.include_router(whatsapp.router, prefix="/api")
