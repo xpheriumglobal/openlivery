@@ -103,6 +103,7 @@ export default function ReportsPage() {
   const [filters, setFilters] = useState<ReportFilters | null>(null);
   const [ops, setOps] = useState<Operations | null>(null);
   const [report, setReport] = useState<CostReport | null>(null);
+  const [leadStats, setLeadStats] = useState<{ total: number; total_value: number; byClient: Record<string, number> }>({ total: 0, total_value: 0, byClient: {} });
   const [rows, setRows] = useState<ReportReply[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
@@ -120,6 +121,20 @@ export default function ReportsPage() {
   const [exporting, setExporting] = useState(false);
 
   useEffect(() => { api<ReportFilters>("/reports/filters").then(setFilters).catch(() => {}); }, []);
+
+  useEffect(() => {
+    const p = clientId ? `?client_id=${clientId}` : "";
+    api<any>(`/leads${p}`).then((r: any) => {
+      const list = Array.isArray(r) ? r : r.leads || r.items || [];
+      const byClient: Record<string, number> = {};
+      list.forEach((l: any) => { if (l.client_id) byClient[l.client_id] = (byClient[l.client_id] || 0) + 1; });
+      setLeadStats({
+        total: list.length,
+        total_value: list.reduce((s: number, l: any) => s + (Number(l.estimated_value) || 0), 0),
+        byClient,
+      });
+    }).catch(() => {});
+  }, [clientId]);
 
   const from = range === "custom" ? customFrom : daysAgoISO(range - 1);
   const to = range === "custom" ? customTo : daysAgoISO(0);
@@ -280,7 +295,18 @@ export default function ReportsPage() {
 
           <section className="section-block">
             <div className="section-heading"><div><h2>{t("reports.sections.byClient")}</h2></div></div>
-            {opsGroupTable(ops.by_client, t("reports.cols.client"), (g) => g.id ? g.name || "—" : t("reports.noClient"))}
+            <div className="table-shell"><table className="data-table">
+              <thead><tr><th>{t("reports.cols.client")}</th><th>Leads</th><th>{t("reports.ops.cols.conversations")}</th><th>{t("reports.ops.cols.contacts")}</th><th>{t("reports.ops.cols.aiPct")}</th><th>{t("reports.ops.cols.handoffs")}</th><th>{t("reports.ops.cols.inbound")}</th><th>{t("reports.ops.cols.firstReply")}</th></tr></thead>
+              <tbody>{ops.by_client.map((g) => (
+                <tr key={g.id ?? "none"}>
+                  <td><strong>{g.id ? g.name || "—" : t("reports.noClient")}</strong></td>
+                  <td><strong>{g.id ? (leadStats.byClient[g.id] || 0) : 0}</strong></td>
+                  <td>{fmtInt(g.conversations)}</td><td>{fmtInt(g.contacts)}</td>
+                  <td>{g.ai_resolved_pct}%</td><td>{fmtInt(g.handoffs)}</td><td>{fmtInt(g.inbound)}</td>
+                  <td>{duration(g.first_reply_s)}</td>
+                </tr>
+              ))}</tbody>
+            </table></div>
           </section>
           <section className="section-block">
             <div className="section-heading"><div><h2>{t("reports.ops.byChannel")}</h2></div></div>
