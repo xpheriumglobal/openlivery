@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import get_current_user
 from ..services.automations import send_welcome, on_stage_change, send_review_request
+from ..services.outbound_dispatcher import dispatch_lead_event
 
 router = APIRouter(prefix="/leads", tags=["Leads"])
 
@@ -964,6 +965,11 @@ def update_lead(
                 send_review_request(db, _row_to_dict(row))
         except Exception:
             pass
+        # Part 13.1: stage change -> 1 outbound webhook to n8n of correct tenant
+        try:
+            dispatch_lead_event(db, agency_id=str(agency), client_id=str(agency), event="lead.stage_changed", payload={"lead_id": str(lead_id), "old_stage": old._mapping.get("stage") or old._mapping.get("status"), "new_stage": data["stage"], "stage": data["stage"]})
+        except Exception:
+            pass
         fresh = db.execute(text("SELECT * FROM lyra.leads WHERE id = :id AND agency_id = :agency"), {"id": lead_id, "agency": agency}).fetchone()
         if fresh is not None:
             row = fresh
@@ -1030,6 +1036,11 @@ def move_stage(
         on_stage_change(db, lead_id, agency, old_stage, payload.stage)
         if payload.stage == "Won":
             send_review_request(db, _row_to_dict(row))
+    except Exception:
+        pass
+    # Part 13.1: stage change -> 1 outbound webhook to n8n of correct tenant
+    try:
+        dispatch_lead_event(db, agency_id=str(agency), client_id=str(agency), event="lead.stage_changed", payload={"lead_id": str(lead_id), "old_stage": old._mapping.get("stage") or old._mapping.get("status"), "new_stage": payload.stage, "stage": payload.stage})
     except Exception:
         pass
     return _row_to_dict(row)
