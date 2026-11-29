@@ -21,6 +21,8 @@ from .routers import (
     conversations,
     dashboard,
     domains,
+    flows,
+    custom_workflows,
     industries,
     leads,
     mobile,
@@ -131,6 +133,8 @@ app.include_router(leads.router, prefix="/api")
 app.include_router(broadcasts.router, prefix="/api")
 app.include_router(broadcast_reports.router, prefix="/api")
 app.include_router(automations.router, prefix="/api")
+app.include_router(flows.router, prefix="/api")
+app.include_router(custom_workflows.router, prefix="/api")
 app.include_router(dashboard.router, prefix="/api")
 app.include_router(reports.router, prefix="/api")
 app.include_router(mobile.router, prefix="/api")
